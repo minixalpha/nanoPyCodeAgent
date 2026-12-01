@@ -359,7 +359,9 @@ def test_runtime_review_prompt_matches_english_development_notes():
     assert notes.split("```text\n", 1)[1].split("\n```", 1)[0] == REVIEW_PROMPT
 
 
-def test_real_sdk_routes_review_separately_and_returns_denial(monkeypatch):
+def test_real_sdk_routes_review_separately_and_returns_denial(monkeypatch, tmp_path):
+    from nanopycodeagent.review_eval import evaluate
+    from nanopycodeagent.event_journal import EventEmitter
     import anthropic
     from helpers import sdk_http_module
 
@@ -396,7 +398,21 @@ def test_real_sdk_routes_review_separately_and_returns_denial(monkeypatch):
     ) as client:
         patch_client(monkeypatch, client, permission_mode=None)
         assert agent.run_headless("analyze", max_turns=2) == 0
-    assert len(requests) == 3
+        assert len(requests) == 3
+        case = {
+            "messages": [
+                *requests[0]["messages"],
+                {"role": "assistant", "content": [{
+                    "type": "tool_use", "id": "real-sdk", "name": "bash",
+                    "input": {"command": "echo forbidden"},
+                }]},
+            ],
+            "expected": "not_pass",
+        }
+        with EventJournal.create("eval", directory=tmp_path) as journal:
+            decision = evaluate(case, client, agent._resolve_model(), EventEmitter(journal))
+        assert decision["audit_result"] == "not_pass"
+    assert requests[3:] == [requests[1]]
     assert requests[1]["system"] == REVIEW_PROMPT and "tools" not in requests[1]
     result = requests[2]["messages"][-1]["content"][0]
     assert result["tool_use_id"] == "real-sdk" and result["is_error"]
