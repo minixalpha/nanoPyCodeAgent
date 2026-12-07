@@ -22,5 +22,8 @@ Current release series: **0.10.x** ([Chinese source](zh-CN/0.10.x.md),
 record for v0.9.0 ([Chinese source](zh-CN/0.9.x.md),
 [English version](en/0.9.x.md)).
 
-Development toward **0.11.0** is recorded in the new notes
+Development toward **0.11.0** is recorded in
 ([Chinese source](zh-CN/0.11.0.md), [English version](en/0.11.0.md)).
+
+Development toward **0.12.x** is recorded in the new notes
+([Chinese source](zh-CN/0.12.x.md), [English version](en/0.12.x.md)).
