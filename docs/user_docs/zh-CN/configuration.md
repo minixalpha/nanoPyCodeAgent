@@ -15,8 +15,9 @@ nanoPyCodeAgent 从进程环境中读取凭据、API endpoint 和模型。可选
 3. 有内置默认值的设置使用其默认值。
 
 Settings 文件只会填补环境中完全没有设置的键,绝不会替换已经存在的键。
-nanoPyCodeAgent 不加载项目 `.env` 文件,没有项目级 settings 文件,也没有用于设置
-凭据、endpoint 或模型的 CLI 选项。
+nanoPyCodeAgent 不加载项目 `.env` 文件,也没有项目级 settings 文件。主模型的凭据、
+endpoint 和模型通过环境变量或 settings 文件配置;权限审核后端支持通过
+`settings.json`、环境变量与 CLI 参数覆盖(见[权限审核后端](#权限审核后端))。
 
 Settings 文件在 Anthropic client 创建和模型选择之前加载,所以交互模式与 headless
 模式遵循同一套优先级。
@@ -32,20 +33,68 @@ Settings 文件在 Anthropic client 创建和模型选择之前加载,所以交�
 覆盖入口。该值在本次调用期间固定，包括交互模式下的所有对话轮次；运行时修改文件，
 只影响下一次启动。
 
-- `auto`：每个参数有效的工具调用，都通过当前 endpoint 和模型的独立请求审核，
-  不向审核员提供工具。`pass` 允许执行；`not_pass` 不执行，并将拒绝结果及原因返回
-  主模型。审核技术异常在交互模式请求单次人工批准，仅 `y` 或 `yes` 表示批准；
-  headless 模式不读取输入、不执行工具，而是返回错误。
+- `auto`：每个参数有效的工具调用，都通过配置的权限审核后端发起独立请求审核（默认
+  使用 `llm` 模式复用主模型与 endpoint，不提供工具；也可切换为 `system_one` 决策
+  模型）。`pass` 允许执行；`not_pass` 不执行，并将拒绝结果及原因返回主模型。审核
+  技术异常在交互模式请求单次人工批准，仅 `y` 或 `yes` 表示批准；headless 模式不读取
+  输入、不执行工具，而是返回错误。
 - `full`：一般调用跳过模型审核，适用于希望在选定环境中不限制工具执行的情况。
 
 两种模式都会校验参数，并阻止部分字面量形式的极端风险操作，例如根目录删除或原始
 磁盘破坏。有限的命令检查不能分析任意脚本或其他语言中的等价操作。两种模式均不提供
 沙箱，也不保证安全。
 
-审核会增加模型用量和延迟。每次审核的输出上限为 2048 tokens，SDK 请求超时为
-60 秒，且不超过任务剩余时间，SDK 自带重试仍然适用。审核不消耗 `--max-turns`，
+审核会增加模型用量和延迟。每次审核请求超时为 60 秒，且不超过任务剩余时间（`llm`
+模式同时有 2048 tokens 输出上限并沿用 SDK 自带重试）。审核不消耗 `--max-turns`，
 但耗时计入 `--time-budget-seconds`，用量和费用也记录在 journal 和 trajectory 中。
 任务总时间耗尽时直接结束，不转人工。
+
+## 权限审核后端
+
+在 `auto` 模式下，nanoPyCodeAgent 支持两种权限审核后端：
+
+- `llm`（默认）：调用 Anthropic-compatible Messages 模型，使用审核提示词与 JSON 契约。
+  默认复用主模型、主 endpoint 和主凭据，也可单独指定模型或供应商。
+- `system_one`：通过 OpenRouter Decisions API 调用 System One 决策模型（默认
+  `typesafe/jev-1.14`，地址 `https://openrouter.ai/api/alpha/decisions`），使用结构化
+  `choice` 问题和可配置放行阈值 `pass_threshold`（默认 `0.5`）。
+
+可在 `~/.nanoPyCodeAgent/settings.json` 顶层的 `permission_review` 对象中设置默认值，
+并支持环境变量和 CLI 覆盖。优先级为 **CLI > 环境变量 > 配置文件 > 默认值**：
+
+| 配置项 | 环境变量 | CLI 选项 | 默认值 |
+| --- | --- | --- | --- |
+| `mode` | `NANOPY_REVIEW_MODE` | `--review-mode` | `llm` |
+| `model` | `NANOPY_REVIEW_MODEL` | `--review-model` | `llm`：主模型；`system_one`：`typesafe/jev-1.14` |
+| `base_url` | `NANOPY_REVIEW_BASE_URL` | `--review-base-url` | `llm`：主 endpoint；`system_one`：`https://openrouter.ai/api/alpha/decisions` |
+| `pass_threshold` | `NANOPY_REVIEW_PASS_THRESHOLD` | `--review-pass-threshold` | `0.5`（`(0, 1]` 区间数值，用于 `system_one`） |
+| `strategy` | `NANOPY_REVIEW_STRATEGY` | `--review-strategy` | `two_question`（`two_question` / `multiclass` / `binary`） |
+| `api_key` / `auth_token` | `NANOPY_REVIEW_API_KEY` / `NANOPY_REVIEW_AUTH_TOKEN`（`system_one` 指向 `https://openrouter.ai` 且未单独配置密钥时回退读取 `OPENROUTER_API_KEY`） | 无 | `llm` 未单独配置端点/凭据时复用主 client |
+
+跨供应商示例（主模型使用 DeepSeek 官方 `deepseek-flash`，审核使用 OpenRouter
+`typesafe/jev-1.14`）：
+
+```json
+{
+  "permission_mode": "auto",
+  "permission_review": {
+    "mode": "system_one",
+    "model": "typesafe/jev-1.14",
+    "base_url": "https://openrouter.ai/api/alpha/decisions",
+    "api_key": "",
+    "pass_threshold": 0.5,
+    "strategy": "two_question"
+  },
+  "env": {
+    "ANTHROPIC_API_KEY": "your-deepseek-key",
+    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+    "ANTHROPIC_MODEL": "deepseek-flash"
+  }
+}
+```
+
+在 `auto` 模式下，缺少审核凭据会在任意模型调用前报错并以状态 `1` 退出；
+`permission_review` 中出现未知字段或非法值会直接阻止启动。
 
 ## 支持的设置
 

@@ -140,7 +140,7 @@ def _step_extra(
         "stop_reason": payload["stop_reason"],
         "duration_ms": payload["duration_ms"],
     }
-    for field in ("purpose", "reviewed_tool_call_id"):
+    for field in ("purpose", "reviewed_tool_call_id", "reviewer_mode", "reviewer_strategy"):
         if field in payload:
             extra[field] = payload[field]
     content = payload["content"]
@@ -270,10 +270,15 @@ def project_atif(entries: Sequence[JournalEntry]) -> JsonObject:
         for entry in entries
         if entry.type == "tool.completed"
     }
-    resolved_costs = {
+    resolved_costs_by_call = {
+        str(entry.payload["model_call_id"]): entry.payload
+        for entry in entries
+        if entry.type == "model.cost_resolved" and isinstance(entry.payload.get("model_call_id"), str)
+    }
+    resolved_costs_by_generation = {
         str(entry.payload["generation_id"]): entry.payload
         for entry in entries
-        if entry.type == "model.cost_resolved"
+        if entry.type == "model.cost_resolved" and "model_call_id" not in entry.payload
     }
     cost_states: list[tuple[str | None, Decimal | None]] = []
     estimated_costs: list[Decimal] = []
@@ -341,7 +346,11 @@ def project_atif(entries: Sequence[JournalEntry]) -> JsonObject:
             }
             generation_id = payload["generation_id"]
             assert generation_id is None or isinstance(generation_id, str)
-            resolved_cost = resolved_costs.get(generation_id)
+            resolved_cost = resolved_costs_by_call.get(model_call_id) or (
+                resolved_costs_by_generation.get(generation_id)
+                if generation_id is not None
+                else None
+            )
             amount = None
             if resolved_cost is not None:
                 amount = Decimal(str(resolved_cost["amount"]))
@@ -376,10 +385,21 @@ def project_atif(entries: Sequence[JournalEntry]) -> JsonObject:
             generation_id = payload["generation_id"]
             assert generation_id is None or isinstance(generation_id, str)
             cost = payload.get("cost")
-            resolved_cost = (
-                resolved_costs.get(generation_id)
-                if generation_id is not None
+            inline_provider_cost = (
+                cost
+                if isinstance(cost, dict)
+                and cost.get("status") == "resolved"
+                and cost.get("kind") != "estimated"
                 else None
+            )
+            resolved_cost = (
+                resolved_costs_by_call.get(model_call_id)
+                or inline_provider_cost
+                or (
+                    resolved_costs_by_generation.get(generation_id)
+                    if generation_id is not None
+                    else None
+                )
             )
             if (
                 resolved_cost is None
@@ -502,6 +522,11 @@ def project_atif(entries: Sequence[JournalEntry]) -> JsonObject:
                 **(
                     {"permission_mode": run_payload["permission_mode"]}
                     if "permission_mode" in run_payload
+                    else {}
+                ),
+                **(
+                    {"permission_review": run_payload["permission_review"]}
+                    if "permission_review" in run_payload
                     else {}
                 ),
             },

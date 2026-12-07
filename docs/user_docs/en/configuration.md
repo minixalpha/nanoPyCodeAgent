@@ -17,8 +17,10 @@ From highest to lowest priority:
 
 The settings file only fills an environment key that is completely unset. It
 never replaces a key that is already present. nanoPyCodeAgent does not load a
-project `.env` file, has no project-level settings file, and has no CLI flags
-for credentials, endpoint, or model selection.
+project `.env` file and has no project-level settings file. Main-agent
+credentials, endpoint, and model are configured via environment variables or
+the settings file; permission-review backend overrides also accept CLI flags
+(see [Permission review backends](#permission-review-backends)).
 
 The settings file is loaded before the Anthropic client is created and before
 the model is selected, so the same precedence applies in interactive and
@@ -38,11 +40,13 @@ The value is fixed for the invocation, including all interactive exchanges;
 editing the file while the agent runs affects only a later invocation.
 
 - `auto`: Every valid tool call is reviewed through an independent request
-  using the current endpoint and model, without giving the reviewer tools.
-  `pass` permits execution; `not_pass` returns the denial and reason to the
-  main model without executing the tool. Technical review failures ask for
-  one-call approval in interactive mode; only `y` or `yes` approves. In
-  headless mode, failure returns an error without reading input or executing.
+  using the configured permission reviewer (defaulting to the main model and
+  endpoint in `llm` mode, without giving the reviewer tools; or a System One
+  decision model in `system_one` mode). `pass` permits execution; `not_pass`
+  returns the denial and reason to the main model without executing the tool.
+  Technical review failures ask for one-call approval in interactive mode; only
+  `y` or `yes` approves. In headless mode, failure returns an error without
+  reading input or executing.
 - `full`: Ordinary calls skip model review. Use it when you want unrestricted
   tool execution within your chosen environment.
 
@@ -51,11 +55,63 @@ such as root deletion and raw disk destruction. This limited command check
 cannot analyze arbitrary scripts or equivalent actions in other languages.
 Neither mode provides a sandbox or guarantees safety.
 
-Reviews add model usage and latency. Each has a 2048-token output limit and a
-60-second SDK request timeout, capped by the remaining task time. SDK retries
-still apply. Reviews do not consume `--max-turns`, but their time counts toward
-`--time-budget-seconds`, and their usage and costs appear in the journal and
-trajectory. An exhausted task deadline stops the task without manual fallback.
+Reviews add model usage and latency. Each review has a 60-second request
+timeout, capped by the remaining task time (`llm` mode also enforces a
+2048-token output limit and inherits SDK retries). Reviews do not consume
+`--max-turns`, but their time counts toward `--time-budget-seconds`, and their
+usage and costs appear in the journal and trajectory. An exhausted task deadline
+stops the task without manual fallback.
+
+## Permission review backends
+
+In `auto` mode, nanoPyCodeAgent supports two permission-review backends:
+
+- `llm` (default): Calls an Anthropic-compatible Messages model using the
+  review prompt and JSON verdict contract. By default it reuses the main
+  model, endpoint, and credentials.
+- `system_one`: Calls a System One decision model through OpenRouter's
+  Decisions API (default `typesafe/jev-1.14` at
+  `https://openrouter.ai/api/alpha/decisions`) using structured `choice`
+  questions and a configurable `pass_threshold` (default `0.5`).
+
+Configure defaults under the top-level `permission_review` object in
+`~/.nanoPyCodeAgent/settings.json`, or override them with environment variables
+or CLI flags. Precedence is **CLI > environment > settings file > defaults**:
+
+| Setting | Environment variable | CLI flag | Default |
+| --- | --- | --- | --- |
+| `mode` | `NANOPY_REVIEW_MODE` | `--review-mode` | `llm` |
+| `model` | `NANOPY_REVIEW_MODEL` | `--review-model` | `llm`: main model; `system_one`: `typesafe/jev-1.14` |
+| `base_url` | `NANOPY_REVIEW_BASE_URL` | `--review-base-url` | `llm`: main endpoint; `system_one`: `https://openrouter.ai/api/alpha/decisions` |
+| `pass_threshold` | `NANOPY_REVIEW_PASS_THRESHOLD` | `--review-pass-threshold` | `0.5` (number in `(0, 1]`, used by `system_one`) |
+| `strategy` | `NANOPY_REVIEW_STRATEGY` | `--review-strategy` | `two_question` (`two_question`, `multiclass`, or `binary`) |
+| `api_key` / `auth_token` | `NANOPY_REVIEW_API_KEY` / `NANOPY_REVIEW_AUTH_TOKEN` (and `OPENROUTER_API_KEY` fallback for `system_one` on `https://openrouter.ai`) | none | `llm`: inherits main client when no separate endpoint/credential is set |
+
+Example `~/.nanoPyCodeAgent/settings.json` running a DeepSeek main model with
+an OpenRouter System One reviewer:
+
+```json
+{
+  "permission_mode": "auto",
+  "permission_review": {
+    "mode": "system_one",
+    "model": "typesafe/jev-1.14",
+    "base_url": "https://openrouter.ai/api/alpha/decisions",
+    "api_key": "",
+    "pass_threshold": 0.5,
+    "strategy": "two_question"
+  },
+  "env": {
+    "ANTHROPIC_API_KEY": "your-deepseek-key",
+    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+    "ANTHROPIC_MODEL": "deepseek-flash"
+  }
+}
+```
+
+When `permission_mode` is `auto`, missing reviewer credentials fail startup
+with exit status `1` before any model call. Unknown keys or invalid values in
+`permission_review` fail startup immediately.
 
 ## Supported settings
 

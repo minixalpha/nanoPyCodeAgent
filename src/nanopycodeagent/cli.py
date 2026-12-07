@@ -17,7 +17,14 @@ import sys
 from pathlib import Path
 
 from .agent import DEFAULT_MAX_TURNS, _package_version, run, run_headless
-from .settings import DEFAULT_MAX_TOKENS, resolve_max_tokens
+from .settings import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_REVIEW_PASS_THRESHOLD,
+    REVIEW_MODES,
+    SYSTEM_ONE_STRATEGIES,
+    resolve_max_tokens,
+    resolve_review_config,
+)
 from .deadline import check_deadline_support
 
 # Reserved by argparse for a misuse of the command line itself, and used here
@@ -80,6 +87,35 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="PATH",
         help="write this headless run as an ATIF-v1.7 JSON file",
+    )
+    parser.add_argument(
+        "--review-mode",
+        choices=REVIEW_MODES,
+        help="permission reviewer backend in auto mode (default: llm)",
+    )
+    parser.add_argument(
+        "--review-model",
+        metavar="MODEL",
+        help="override the model used for permission review",
+    )
+    parser.add_argument(
+        "--review-base-url",
+        metavar="URL",
+        help="override the API endpoint used for permission review",
+    )
+    parser.add_argument(
+        "--review-pass-threshold",
+        type=float,
+        metavar="PROB",
+        help=(
+            "minimum pass probability in (0, 1] required by the system_one "
+            f"reviewer (default: {DEFAULT_REVIEW_PASS_THRESHOLD})"
+        ),
+    )
+    parser.add_argument(
+        "--review-strategy",
+        choices=SYSTEM_ONE_STRATEGIES,
+        help="question layout used by the system_one reviewer (default: two_question)",
     )
     parser.add_argument(
         "--version",
@@ -147,6 +183,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--time-budget-seconds must be at least 1")
     try:
         max_tokens = resolve_max_tokens(args.max_tokens)
+        review_config = resolve_review_config(
+            mode=args.review_mode,
+            model=args.review_model,
+            base_url=args.review_base_url,
+            pass_threshold=args.review_pass_threshold,
+            strategy=args.review_strategy,
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -156,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--trajectory requires a headless task")
         if args.time_budget_seconds is not None:
             parser.error("--time-budget-seconds requires a headless task")
-        return run(max_tokens=max_tokens)
+        return run(max_tokens=max_tokens, review_config=review_config)
     if args.time_budget_seconds is not None:
         try:
             check_deadline_support()
@@ -169,4 +212,5 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=max_tokens,
         time_budget_seconds=args.time_budget_seconds,
         trajectory_path=trajectory_path,
+        review_config=review_config,
     )

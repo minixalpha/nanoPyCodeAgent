@@ -16,20 +16,42 @@ DEFAULT_RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 15.0)
 RETRYABLE_HTTP_STATUSES = frozenset({404, 408, 409, 429, 500, 502, 503, 504})
 
 # Static price lists in USD per million tokens for providers that return token
-# usage but not a per-request cost. DeepSeek's official endpoint is the current
+# usage but not a per-request cost. DeepSeek's official endpoint is the primary
 # case: it reports ``input_tokens``, ``output_tokens``, and cache token counts,
 # but no ``cost`` field and no generation id, so the existing usage and
 # generation reconciliation paths cannot resolve a cost. Update these numbers
 # when the provider changes its pricing. DeepSeek's cache-write price is zero.
-_TOKEN_PRICES: dict[str, dict[str, Decimal]] = {
-    "deepseek-flash": {
-        "input": Decimal("0.3"),
-        "output": Decimal("1.2"),
-        "cache_read": Decimal("0.006"),
-        "cache_write": Decimal("0"),
-    },
+# TypeSafe Jev prices input tokens only (output tokens are unmetered) and serves
+# solely as a fallback if a gateway omits inline ``usage.cost``.
+_TOKEN_PRICES: dict[str, tuple[str, dict[str, Decimal]]] = {
+    "deepseek-flash": (
+        "token_estimate.deepseek",
+        {
+            "input": Decimal("0.3"),
+            "output": Decimal("1.2"),
+            "cache_read": Decimal("0.006"),
+            "cache_write": Decimal("0"),
+        },
+    ),
+    "typesafe/jev-1.14": (
+        "token_estimate.typesafe",
+        {
+            "input": Decimal("0.042"),
+            "output": Decimal("0"),
+            "cache_read": Decimal("0.042"),
+            "cache_write": Decimal("0"),
+        },
+    ),
 }
 _TOKENS_PER_PRICE_UNIT = Decimal(1_000_000)
+
+
+def _lookup_token_price(model: str) -> tuple[str, dict[str, Decimal]] | None:
+    if model in _TOKEN_PRICES:
+        return _TOKEN_PRICES[model]
+    if model.startswith("typesafe/jev-1.14-"):
+        return _TOKEN_PRICES["typesafe/jev-1.14"]
+    return None
 
 
 def estimated_cost(model: object, usage: JsonObject | None) -> JsonObject | None:
@@ -43,9 +65,10 @@ def estimated_cost(model: object, usage: JsonObject | None) -> JsonObject | None
     """
     if not isinstance(model, str) or not isinstance(usage, dict):
         return None
-    prices = _TOKEN_PRICES.get(model)
-    if prices is None:
+    entry = _lookup_token_price(model)
+    if entry is None:
         return None
+    source, prices = entry
     if "input_tokens" not in usage or "output_tokens" not in usage:
         return None
     counts: dict[str, int] = {}
@@ -71,7 +94,7 @@ def estimated_cost(model: object, usage: JsonObject | None) -> JsonObject | None
         "status": "resolved",
         "amount": str(amount),
         "currency": "USD",
-        "source": "token_estimate.deepseek",
+        "source": source,
         "kind": "estimated",
     }
 

@@ -10,7 +10,10 @@
 
 ```text
 nanoPyCodeAgent [-h] [-p TEXT | --prompt-file PATH] [--max-turns N] [--max-tokens N]
-                [--time-budget-seconds N] [--trajectory PATH] [--version]
+                [--time-budget-seconds N] [--trajectory PATH]
+                [--review-mode {llm,system_one}] [--review-model MODEL]
+                [--review-base-url URL] [--review-pass-threshold PROB]
+                [--review-strategy {two_question,multiclass,binary}] [--version]
 ```
 
 ## 模式与任务输入
@@ -67,6 +70,11 @@ nanoPyCodeAgent -p "fix the failing tests"
 | `--max-tokens N` | `ANTHROPIC_MAX_TOKENS` 或 `32768` | 两种模式下每次模型回复的最大生成 token 数。`N` 必须是正整数；CLI 值优先于环境变量与 settings 文件。 |
 | `--time-budget-seconds N` | 禁用 | 将 headless 解题工作限制在 `N` 秒墙钟时间内。`N` 必须是正整数；要求 POSIX 主线程且没有已启用的实时信号定时器。 |
 | `--trajectory PATH` | 禁用 | 把 headless run 写成一份 ATIF-v1.7 JSON 文档;参见[Trajectory 输出](#trajectory-输出)。 |
+| `--review-mode {llm,system_one}` | `llm` | 选择 `auto` 模式下的权限审核后端，优先于 `NANOPY_REVIEW_MODE` 与配置文件。 |
+| `--review-model MODEL` | 取决于后端 | 覆盖权限审核使用的模型。 |
+| `--review-base-url URL` | 取决于后端 | 覆盖权限审核使用的 API endpoint。 |
+| `--review-pass-threshold PROB` | `0.5` | `system_one` 审核放行所需的最小概率阈值，取值范围 `(0, 1]`。 |
+| `--review-strategy {two_question,multiclass,binary}` | `two_question` | `system_one` 审核使用的题型策略。 |
 | `--version` | 无 | 打印 `nanoPyCodeAgent VERSION` 并成功退出。 |
 
 `--max-turns` 统计模型回复,只含 tool call 的回复也计入。如果第 `N` 个回复仍然请求
@@ -124,8 +132,9 @@ run 最多自动恢复一次**。后续请求保留可见的部分文本和提�
 审核技术异常只在交互模式请求人工批准；headless 模式不读取 stdin，直接返回错误。
 agent 可以继续选择其他操作，因此拒绝本身不会把进程退出状态改为失败。
 
-权限模式通过用户配置文件中的 `permission_mode` 在启动前设置，没有权限 CLI 选项。
-参阅[配置参考](configuration.md#权限模式)。
+在 `auto` 和 `full` 之间切换仍通过用户配置文件顶层的 `permission_mode` 在启动前设置；
+在 `auto` 模式下，审核后端与参数可通过 `permission_review`、`NANOPY_REVIEW_*` 环境变量
+或 `--review-*` CLI 选项切换。参阅[配置参考](configuration.md#权限模式)。
 
 审核请求的耗时、用量和费用计入任务，但不消耗 `--max-turns`。journal 和 ATIF 用
 `purpose: permission_review` 及对应工具调用 ID 标记审核模型调用。ATIF 在
