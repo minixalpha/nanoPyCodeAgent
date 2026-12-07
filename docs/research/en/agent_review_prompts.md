@@ -494,7 +494,7 @@ The following is this report's design analysis, not upstream prompt text or expe
 5. **Separate denial from review failure.** DSH explicitly distinguishes `AUTO_REVIEW_DENIED` and `AUTO_REVIEW_FAILED`. This project's planned human fallback on failure is its own product choice, not DSH's current behavior. No available human answer must not mean automatic execution.
 6. **Output can be simple, but evidence cannot rest on model claims.** This project's `audit_result` and `reason` can express a final decision. Risk and authorization fields for debugging can be decided later. Code must still enforce identity between reviewed and executed arguments, validate JSON, authenticate provenance, and cover calls.
 
-The project's prompt draft is in the [0.11.0 Chinese development notes](../../dev_notes/zh-CN/0.11.0.md). After maintainer corrections, generate the English development notes and ensure the English prompt in code matches them verbatim. This report presents reference implementations and does not replace that finalization process.
+The project's prompt draft is in the [0.11.0 Chinese development notes](../../dev_notes/zh-CN/0.11.x.md). After maintainer corrections, generate the English development notes and ensure the English prompt in code matches them verbatim. This report presents reference implementations and does not replace that finalization process.
 
 ## 7. Reproducible sources
 

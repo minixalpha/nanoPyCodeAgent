@@ -355,7 +355,7 @@ def test_review_time_counts_toward_task_deadline(monkeypatch, tmp_path):
 
 
 def test_runtime_review_prompt_matches_english_development_notes():
-    notes = (Path(__file__).parents[1] / "docs/dev_notes/en/0.11.0.md").read_text()
+    notes = (Path(__file__).parents[1] / "docs/dev_notes/en/0.11.x.md").read_text()
     assert notes.split("```text\n", 1)[1].split("\n```", 1)[0] == REVIEW_PROMPT
 
 
