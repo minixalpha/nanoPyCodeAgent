@@ -11,7 +11,10 @@ task.
 
 ```text
 nanoPyCodeAgent [-h] [-p TEXT | --prompt-file PATH] [--max-turns N] [--max-tokens N]
-                [--time-budget-seconds N] [--trajectory PATH] [--version]
+                [--time-budget-seconds N] [--trajectory PATH]
+                [--review-mode {llm,system_one}] [--review-model MODEL]
+                [--review-base-url URL] [--review-pass-threshold PROB]
+                [--review-strategy {two_question,multiclass,binary}] [--version]
 ```
 
 ## Modes and task input
@@ -74,6 +77,11 @@ working directory.
 | `--max-tokens N` | `ANTHROPIC_MAX_TOKENS` or `32768` | Maximum generated tokens per model reply in either mode. `N` must be a positive integer; the CLI value overrides environment and settings-file values. |
 | `--time-budget-seconds N` | disabled | Limit headless task work to `N` wall-clock seconds. `N` must be a positive integer; requires a POSIX main thread without an active real-time alarm. |
 | `--trajectory PATH` | disabled | Write the headless run as one ATIF-v1.7 JSON document. See [Trajectory output](#trajectory-output). |
+| `--review-mode {llm,system_one}` | `llm` | Select the permission reviewer backend used in `auto` mode. Overrides `NANOPY_REVIEW_MODE` and `permission_review.mode`. |
+| `--review-model MODEL` | mode-dependent | Override the model used for permission review. |
+| `--review-base-url URL` | mode-dependent | Override the API endpoint used for permission review. |
+| `--review-pass-threshold PROB` | `0.5` | Minimum pass probability in `(0, 1]` required by the `system_one` reviewer. |
+| `--review-strategy {two_question,multiclass,binary}` | `two_question` | Question layout used by the `system_one` reviewer. |
 | `--version` | — | Print `nanoPyCodeAgent VERSION` and exit successfully. |
 
 `--max-turns` counts model replies, including replies that contain only tool
@@ -146,8 +154,10 @@ asks for manual approval only in interactive mode; headless runs return an
 error without reading stdin. The agent may continue with another action, so
 a denial does not itself change the process exit status to failure.
 
-Set the startup-only `permission_mode` in the user settings file to change
-modes; there is no permission CLI flag. See the
+Set the startup-only `permission_mode` in the user settings file to switch
+between `auto` and `full`. In `auto` mode, the reviewer backend and parameters
+can be configured in `permission_review`, via `NANOPY_REVIEW_*` environment
+variables, or with the `--review-*` CLI flags. See the
 [configuration reference](configuration.md#permission-modes).
 
 Review requests count toward task time, usage, and cost, but not `--max-turns`.

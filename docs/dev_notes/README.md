@@ -1,7 +1,7 @@
 # Development Notes
 
 Development notes for nanoPyCodeAgent, organized one file per `X.Y.x` release
-series (e.g. `0.1.x.md`) or individual version (e.g. `0.11.0.md`).
+series (e.g. `0.1.x.md`).
 
 Notes are bilingual, split by language:
 
@@ -22,5 +22,8 @@ Current release series: **0.10.x** ([Chinese source](zh-CN/0.10.x.md),
 record for v0.9.0 ([Chinese source](zh-CN/0.9.x.md),
 [English version](en/0.9.x.md)).
 
-Development toward **0.11.0** is recorded in the new notes
-([Chinese source](zh-CN/0.11.0.md), [English version](en/0.11.0.md)).
+The **0.11.x** notes retain the development record for v0.11.0
+([Chinese source](zh-CN/0.11.x.md), [English version](en/0.11.x.md)).
+
+Development toward **0.12.x** is recorded in the new notes
+([Chinese source](zh-CN/0.12.x.md), [English version](en/0.12.x.md)).

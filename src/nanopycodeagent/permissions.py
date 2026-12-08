@@ -81,6 +81,14 @@ class PermissionDecision:
         }
 
 
+def bound_review_reason(reason: str) -> str:
+    """Normalize whitespace and bound presentation text without altering decisions."""
+    reason = reason.strip()
+    if len(reason) > MAX_REVIEW_REASON_CHARS:
+        reason = reason[:MAX_REVIEW_REASON_CHARS - 1] + "…"
+    return reason
+
+
 def parse_review(text: str) -> PermissionDecision:
     """Reject malformed, ambiguous, or incomplete review responses."""
     def unique_members(pairs):
@@ -99,11 +107,7 @@ def parse_review(text: str) -> PermissionDecision:
     reason = value["reason"]
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("review reason must be a non-empty string")
-    reason = reason.strip()
-    # Bound presentation text without changing a valid authorization decision.
-    if len(reason) > MAX_REVIEW_REASON_CHARS:
-        reason = reason[:MAX_REVIEW_REASON_CHARS - 1] + "…"
-    return PermissionDecision(value["audit_result"] == "pass", reason, "model")
+    return PermissionDecision(value["audit_result"] == "pass", bound_review_reason(reason), "model")
 
 
 def _root_target(value: str) -> bool:
@@ -172,7 +176,7 @@ def authorize(
     mode: str,
     name: str,
     arguments: dict,
-    review: Callable[[], str],
+    review: Callable[[], PermissionDecision | str],
     *,
     interactive: bool,
 ) -> PermissionDecision:
@@ -183,7 +187,10 @@ def authorize(
     if mode == "full":
         return PermissionDecision(True, "Full mode skips model review.", "full")
     try:
-        return parse_review(review())
+        outcome = review()
+        if isinstance(outcome, PermissionDecision):
+            return outcome
+        return parse_review(outcome)
     except Exception as exc:
         detail = f"{type(exc).__name__}: {exc}"
         if not interactive:

@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import uuid
+from contextlib import nullcontext
 from copy import copy, deepcopy
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -60,8 +61,14 @@ from .event_journal import (
 )
 from .read_tool import run_read
 from .permissions import PermissionDecision, REVIEW_PROMPT, authorize
+from .reviewers import LlmReviewer, Reviewer, create_reviewer
 from .settings import (
-    DEFAULT_MAX_TOKENS, load_permission_mode, load_settings_env, resolve_max_tokens,
+    DEFAULT_MAX_TOKENS,
+    ReviewConfig,
+    load_permission_mode,
+    load_settings_env,
+    resolve_max_tokens,
+    resolve_review_config,
 )
 from .terminal import Spinner, print_tool_output, print_tool_use
 from .tool_validation import TOOLS, tool_input_error
@@ -561,60 +568,10 @@ def _review_one_tool(
     client, model: str, history: list, previous_results: list,
     block: ToolUseBlock, *, emitter: EventEmitter, remaining: float | None,
 ) -> str:
-    """Make an independent, tool-free review request and account for its cost."""
-    tool = next(tool for tool in TOOLS if tool["name"] == block.name)
-    snapshot = {
-        "cwd": os.getcwd(),
-        "messages": _json_value(history),
-        "completed_tool_results": _json_value(previous_results),
-        "pending_tool_call": {
-            "id": block.id, "name": block.name,
-            "description": tool["description"],
-            "parameters": tool["input_schema"], "arguments": deepcopy(block.input),
-        },
-    }
-    call_id = f"review-{uuid.uuid4()}"
-    metadata = {"purpose": "permission_review", "reviewed_tool_call_id": block.id}
-    emitter.emit("model.started", {
-        "model_call_id": call_id, "model": model, **metadata,
-        "source_timestamp": utc_now(),
-    })
-    started = time.perf_counter_ns()
-    generation_id = None
-    try:
-        with Spinner("Reviewing..."), client.messages.stream(
-            model=model, max_tokens=2048, system=REVIEW_PROMPT,
-            messages=[{"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)}],
-            timeout=min(60.0, remaining) if remaining is not None else 60.0,
-        ) as stream:
-            generation_id = _response_header(stream, "x-generation-id")
-            for _ in stream:
-                pass
-            message = stream.get_final_message()
-    except BaseException as exc:
-        emitter.emit("model.failed", {
-            "model_call_id": call_id, **metadata,
-            "error_type": type(exc).__name__, "message": str(exc),
-            "generation_id": generation_id,
-            "duration_ms": (time.perf_counter_ns() - started) / 1_000_000,
-            "will_retry": False, "retry_delay_seconds": 0,
-            "source_timestamp": utc_now(),
-        })
-        raise
-    emitter.emit("model.completed", {
-        **_model_completion_payload(
-            message, model_call_id=call_id, model=model,
-            content=_native_content_blocks(message.content), generation_id=generation_id,
-            duration_ms=(time.perf_counter_ns() - started) / 1_000_000,
-        ),
-        **metadata,
-    })
-    if message.stop_reason != "end_turn" or any(
-        block.type not in {"text", "thinking", "redacted_thinking"}
-        for block in message.content
-    ):
-        raise ValueError("review did not finish with a complete text response")
-    return "".join(block.text for block in message.content if block.type == "text")
+    """Make an independent, tool-free LLM review request and account for its cost."""
+    return LlmReviewer(client, model, owns_client=False).review_raw(
+        history, previous_results, block, emitter=emitter, remaining=remaining,
+    )
 
 
 def _run_exchange(
@@ -630,6 +587,7 @@ def _run_exchange(
     trajectory_path: Path | None = None,
     permission_mode: str = "auto",
     interactive: bool = False,
+    reviewer: Reviewer | None = None,
 ) -> RunOutcome:
     """Reply to the conversation so far, running tools until the model stops.
 
@@ -642,6 +600,16 @@ def _run_exchange(
     run_id = f"run-{uuid.uuid4()}"
     if time_budget_seconds is not None:
         check_deadline_support()
+    active_reviewer = (
+        reviewer
+        if reviewer is not None
+        else (LlmReviewer(client, model, owns_client=False) if permission_mode == "auto" else None)
+    )
+    review_cost_target = (
+        active_reviewer.cost_reconciliation_target()
+        if active_reviewer is not None
+        else None
+    )
     run_started_ns = time.perf_counter_ns()
     projector = _TextOutputProjector(reply_prefix)
     with EventJournal.create(run_id) as journal:
@@ -659,6 +627,11 @@ def _run_exchange(
                 "max_tokens": max_tokens,
                 "time_budget_seconds": time_budget_seconds,
                 "permission_mode": permission_mode,
+                **(
+                    {"permission_review": active_reviewer.describe()}
+                    if active_reviewer is not None
+                    else {}
+                ),
                 "producer": {
                     "name": "nanoPyCodeAgent",
                     "version": _package_version(),
@@ -687,11 +660,13 @@ def _run_exchange(
                 time_budget_seconds=time_budget_seconds,
                 permission_mode=permission_mode,
                 interactive=interactive,
+                reviewer=active_reviewer,
             )
         except BaseException as exc:
             cost_reconciliation = _reconcile_costs(
                 client, journal, emitter,
                 max_seconds=_COST_RECONCILIATION_SECONDS if time_budget_seconds else None,
+                review_cost_target=review_cost_target,
             )
             emitter.emit(
                 "run.failed",
@@ -713,6 +688,7 @@ def _run_exchange(
             cost_reconciliation = _reconcile_costs(
                 client, journal, emitter,
                 max_seconds=_COST_RECONCILIATION_SECONDS if time_budget_seconds else None,
+                review_cost_target=review_cost_target,
             )
             emitter.emit(
                 "run.completed",
@@ -749,6 +725,7 @@ def _run_model_loop(
     time_budget_seconds: int | None = None,
     permission_mode: str = "auto",
     interactive: bool = False,
+    reviewer: Reviewer | None = None,
 ) -> RunOutcome:
     """Run model replies and tool calls for an already-started Agent Run."""
     turns = 0
@@ -974,13 +951,17 @@ def _run_model_loop(
                     block = deepcopy(block)
                     permission = None
                     if block.id not in input_errors:
-                        def review() -> str:
+                        active_reviewer = reviewer or LlmReviewer(
+                            client, model, owns_client=False
+                        )
+
+                        def review() -> PermissionDecision:
                             history = messages[:-1] + [{
                                 "role": "assistant",
                                 "content": request_content[:index + 1],
                             }]
-                            return _review_one_tool(
-                                client, model, history, results, block,
+                            return active_reviewer.review(
+                                history, results, block,
                                 emitter=emitter, remaining=remaining,
                             )
 
@@ -1004,29 +985,48 @@ def _run_model_loop(
         messages.append({"role": "user", "content": results})
 
 
+_UNSET_COST_TARGET = object()
+
+
 def _reconcile_costs(
-    client: anthropic.Anthropic,
+    client: anthropic.Anthropic | None,
     journal: EventJournal,
     emitter: EventEmitter,
     *,
     max_seconds: float | None = None,
+    review_cost_target: object = _UNSET_COST_TARGET,
 ) -> list[JsonObject]:
     """Reconcile pending or estimated costs without affecting the run outcome."""
-    base_url = getattr(client, "base_url", "")
-    credential = client.api_key or client.auth_token
-    if not isinstance(credential, str) or not credential:
+    main_target: tuple[object, str] | None = None
+    if client is not None:
+        base_url = getattr(client, "base_url", "")
+        credential = getattr(client, "api_key", None) or getattr(client, "auth_token", None)
+        if isinstance(credential, str) and credential:
+            main_target = (base_url, credential)
+    resolved_review_target: tuple[object, str] | None = (
+        main_target
+        if review_cost_target is _UNSET_COST_TARGET
+        else review_cost_target  # type: ignore[assignment]
+    )
+    if main_target is None and resolved_review_target is None:
         return []
     outcomes: list[JsonObject] = []
     deadline = None if max_seconds is None else time.monotonic() + max_seconds
     entries = EventJournal.replay(journal.path)
-    already_resolved = {
+    already_resolved_calls = {
+        str(entry.payload["model_call_id"])
+        for entry in entries
+        if entry.type == "model.cost_resolved" and isinstance(entry.payload.get("model_call_id"), str)
+    }
+    already_resolved_legacy = {
         str(entry.payload["generation_id"])
         for entry in entries
-        if entry.type == "model.cost_resolved"
+        if entry.type == "model.cost_resolved" and "model_call_id" not in entry.payload
     }
     for entry in entries:
         if entry.type not in {"model.completed", "model.failed"}:
             continue
+        model_call_id = entry.payload.get("model_call_id")
         generation_id = entry.payload.get("generation_id")
         cost = (
             pending_cost(generation_id)
@@ -1035,24 +1035,33 @@ def _reconcile_costs(
         )
         if (
             not isinstance(generation_id, str)
-            or generation_id in already_resolved
+            or (isinstance(model_call_id, str) and model_call_id in already_resolved_calls)
+            or generation_id in already_resolved_legacy
             or not isinstance(cost, dict)
             or (cost.get("status") != "pending" and cost.get("kind") != "estimated")
         ):
             continue
+        is_review = entry.payload.get("purpose") == "permission_review"
+        target = resolved_review_target if is_review else main_target
+        if target is None:
+            continue
+        target_base_url, target_credential = target
         diagnostics: list[JsonObject] = []
         if deadline is not None and time.monotonic() >= deadline:
             break
         try:
             with wall_clock_limit(None if deadline is None else deadline - time.monotonic()):
                 resolved = resolve_generation_cost(
-                    base_url, generation_id, credential, diagnostics=diagnostics,
+                    target_base_url, generation_id, target_credential, diagnostics=diagnostics,
                 )
         except DeadlineExceeded:
             outcomes.append({"generation_id": generation_id, "status": "unresolved",
                              "attempts": diagnostics, "reason": "finalization_deadline"})
             break
         if resolved is not None:
+            if isinstance(model_call_id, str) and model_call_id:
+                resolved["model_call_id"] = model_call_id
+                already_resolved_calls.add(model_call_id)
             resolved["source_timestamp"] = utc_now()
             emitter.emit("model.cost_resolved", resolved)
         outcomes.append(
@@ -1065,7 +1074,17 @@ def _reconcile_costs(
     return outcomes
 
 
-def run(*, max_tokens: int | None = None) -> int:
+def _permission_banner(permission_mode: str, reviewer: Reviewer | None) -> str:
+    if permission_mode != "auto" or reviewer is None:
+        return permission_mode
+    return f"{permission_mode} ({reviewer.mode}: {reviewer.model})"
+
+
+def run(
+    *,
+    max_tokens: int | None = None,
+    review_config: ReviewConfig | None = None,
+) -> int:
     """Start the read → ask → answer loop until the user types ``/exit``.
 
     A reply may include tool calls; they are executed and their results
@@ -1073,40 +1092,53 @@ def run(*, max_tokens: int | None = None) -> int:
     Returns the process exit code.
     """
     permission_mode = load_permission_mode()
+    review_config = review_config if review_config is not None else resolve_review_config()
     max_tokens = resolve_max_tokens(max_tokens)
     client = _create_client()
     if client is None:
         return 1
 
     model = _resolve_model()
+    reviewer: Reviewer | None = None
+    if permission_mode == "auto":
+        try:
+            reviewer = create_reviewer(
+                review_config, main_client=client, main_model=model
+            )
+        except ValueError as exc:
+            print(f"Permission review configuration error: {exc}", file=sys.stderr)
+            return 1
+
     print(
         f"nanoPyCodeAgent v{_package_version()} — model {model}, "
-        f"max tokens {max_tokens}, permissions {permission_mode} "
+        f"max tokens {max_tokens}, permissions {_permission_banner(permission_mode, reviewer)} "
         "(set ANTHROPIC_MODEL to override)."
     )
     print("Type a message to chat, or /exit to quit.")
 
     messages: list[MessageParam] = []
-    while True:
-        try:
-            # The blank line before the prompt is printed separately: readline
-            # measures the prompt to place the cursor, and a newline inside it
-            # throws that off.
-            print()
-            user_input = input("You> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not user_input:
-            continue
-        if user_input == "/exit":
-            break
+    with (reviewer if reviewer is not None else nullcontext()):
+        while True:
+            try:
+                # The blank line before the prompt is printed separately: readline
+                # measures the prompt to place the cursor, and a newline inside it
+                # throws that off.
+                print()
+                user_input = input("You> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not user_input:
+                continue
+            if user_input == "/exit":
+                break
 
-        messages.append({"role": "user", "content": user_input})
-        _run_exchange(
-            client, model, messages, SYSTEM_PROMPT, max_tokens=max_tokens,
-            permission_mode=permission_mode, interactive=True,
-        )
+            messages.append({"role": "user", "content": user_input})
+            _run_exchange(
+                client, model, messages, SYSTEM_PROMPT, max_tokens=max_tokens,
+                permission_mode=permission_mode, interactive=True,
+                reviewer=reviewer,
+            )
 
     print("Bye!")
     return 0
@@ -1119,6 +1151,7 @@ def run_headless(
     max_tokens: int | None = None,
     time_budget_seconds: int | None = None,
     trajectory_path: Path | None = None,
+    review_config: ReviewConfig | None = None,
 ) -> int:
     """Work ``task`` to completion without a user, and return the exit code.
 
@@ -1131,42 +1164,56 @@ def run_headless(
     credentials, an API that keeps refusing — exits non-zero.
     """
     permission_mode = load_permission_mode()
+    review_config = review_config if review_config is not None else resolve_review_config()
     max_tokens = resolve_max_tokens(max_tokens)
     client = _create_client()
     if client is None:
         return 1
 
     model = _resolve_model()
+    reviewer: Reviewer | None = None
+    if permission_mode == "auto":
+        try:
+            reviewer = create_reviewer(
+                review_config, main_client=client, main_model=model
+            )
+        except ValueError as exc:
+            print(f"Permission review configuration error: {exc}", file=sys.stderr)
+            return 1
+
     # The banner goes to stderr so stdout carries the run itself: the
     # model's prose and the echoed tool calls, nothing else.
     print(
         f"nanoPyCodeAgent v{_package_version()} — model {model}, "
-        f"max turns {max_turns}, max tokens {max_tokens}, permissions {permission_mode}, "
+        f"max turns {max_turns}, max tokens {max_tokens}, "
+        f"permissions {_permission_banner(permission_mode, reviewer)}, "
         f"time budget {time_budget_seconds if time_budget_seconds else 'none'}",
         file=sys.stderr,
     )
 
     messages: list[MessageParam] = [{"role": "user", "content": task}]
-    try:
-        outcome = _run_exchange(
-            client,
-            model,
-            messages,
-            HEADLESS_SYSTEM_PROMPT,
-            max_turns=max_turns,
-            max_tokens=max_tokens,
-            time_budget_seconds=time_budget_seconds,
-            reply_prefix="",
-            trajectory_path=trajectory_path,
-            permission_mode=permission_mode,
-        )
-    except (anthropic.APIError, *HTTP_ERRORS) as exc:
-        # Printed verbatim on purpose: a harness classifies a failed run by
-        # pattern-matching this text (rate limit, overloaded, context length,
-        # …) to decide whether retrying is worth anything. Rewording it, or
-        # swallowing it, throws that away.
-        print(f"API error: {exc}", file=sys.stderr)
-        return 1
+    with (reviewer if reviewer is not None else nullcontext()):
+        try:
+            outcome = _run_exchange(
+                client,
+                model,
+                messages,
+                HEADLESS_SYSTEM_PROMPT,
+                max_turns=max_turns,
+                max_tokens=max_tokens,
+                time_budget_seconds=time_budget_seconds,
+                reply_prefix="",
+                trajectory_path=trajectory_path,
+                permission_mode=permission_mode,
+                reviewer=reviewer,
+            )
+        except (anthropic.APIError, *HTTP_ERRORS) as exc:
+            # Printed verbatim on purpose: a harness classifies a failed run by
+            # pattern-matching this text (rate limit, overloaded, context length,
+            # …) to decide whether retrying is worth anything. Rewording it, or
+            # swallowing it, throws that away.
+            print(f"API error: {exc}", file=sys.stderr)
+            return 1
     if outcome == "max_turns_exhausted":
         turns = "turn" if max_turns == 1 else "turns"
         print(

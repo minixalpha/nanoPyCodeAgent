@@ -71,6 +71,19 @@ def test_estimated_cost_defaults_absent_cache_counts_to_zero():
     }
 
 
+@pytest.mark.parametrize("model", ["typesafe/jev-1.14", "typesafe/jev-1.14-20261014"])
+def test_estimated_cost_prices_typesafe_jev_input_only(model):
+    assert estimated_cost(
+        model, {"input_tokens": 1000, "output_tokens": 131}
+    ) == {
+        "status": "resolved",
+        "amount": "0.000042",
+        "currency": "USD",
+        "source": "token_estimate.typesafe",
+        "kind": "estimated",
+    }
+
+
 @pytest.mark.parametrize(
     ("model", "usage"),
     [
