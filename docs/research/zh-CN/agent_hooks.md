@@ -826,6 +826,185 @@ export function apply(ctx) {
 
 ---
 
+### 6.7 典型外部 Hook 脚本示例（stdin/stdout 协议实操）
+
+对于 Claude Code、Codex、Grok Build 以及 DeepSeek Harness 的外部命令桥接插件，配置里的 `command` 最终会作为子进程运行：**事件载荷通过 `stdin` 传入 JSON，脚本通过 `stdout`（结构化 JSON 或纯文本）与退出码（`0` 正常、`2` 阻断、其他非零默认 Fail-Open）返回决策**。下面给出 5 个可直接改造使用的典型脚本。
+
+#### 示例 1：`PreToolUse` 安全拦截 + 参数改写（Python，跨 Claude Code / Codex / Grok Build）
+
+适用于在 `Bash` 工具执行前拦截高危命令，或对安全命令做透明改写（如强制 `pytest` 静默输出）。通过同时兼容 `tool_input` / `toolInput` 字段，一份脚本即可跨三者运行；放行时直接 `exit 0` 且不输出 stdout（最稳妥的跨 Agent 空操作，避免 Codex 拒绝不带 `updatedInput` 的单独 `allow`）：
+
+```python
+#!/usr/bin/env python3
+"""PreToolUse hook: 拦截危险 Shell 命令，并为 pytest 自动附加 -q。"""
+import json
+import re
+import sys
+
+BLOCKED_PATTERNS = [
+    (r"\bgit\s+push\s+.*(--force|-f)\b", "禁止使用 git push --force，请改用 --force-with-lease 或人工执行"),
+    (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|\$HOME|~)\b", "禁止递归强制删除根目录或家目录"),
+]
+
+def main() -> None:
+    payload = json.load(sys.stdin)
+    tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
+    command = tool_input.get("command", "")
+    if not isinstance(command, str) or not command:
+        return  # exit 0 + 空输出 = 放行
+
+    # 1. 命中黑名单：返回结构化 deny（也可直接写 stderr 并 sys.exit(2)）
+    for pattern, reason in BLOCKED_PATTERNS:
+        if re.search(pattern, command):
+            print(json.dumps({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }, ensure_ascii=False))
+            return
+
+    # 2. 示例改写：给裸 pytest 加上 -q，减少上下文噪音
+    if command.strip() == "pytest":
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "updatedInput": {**tool_input, "command": "pytest -q"},
+                "additionalContext": "Hook 已自动将 pytest 改写为 pytest -q。",
+            }
+        }, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+```
+
+#### 示例 2：`PreToolUse` 零依赖 Shell 守卫（POSIX `sh`，Exit Code `2` 阻断）
+
+改编自 Grok Build 官方示例 [`safe-shell-guard.sh`](../../../references/grok-build/crates/codegen/xai-grok-hooks/examples/hooks/bin/safe-shell-guard.sh)，无需 Python 或 `jq`；命中危险模式时向 `stderr` 输出原因并以退出码 `2` 阻断（在 Claude Code、Codex、Grok Build 均生效）：
+
+```sh
+#!/bin/sh
+# check-shell-guard.sh — 零依赖高危命令拦截脚本
+INPUT=$(cat)
+COMMAND=$(printf '%s' "$INPUT" | grep -o '"command":"[^"]*"' | head -n 1 | sed 's/"command":"//;s/"$//')
+[ -z "$COMMAND" ] && exit 0
+
+LOWER_CMD=$(printf '%s' "$COMMAND" | tr '[:upper:]' '[:lower:]')
+case "$LOWER_CMD" in
+  *"rm -rf /"*|*"sudo rm -rf"*|*"mkfs"*|*"> /dev/sda"*|*"> /dev/nvme"*)
+    printf 'Blocked destructive shell command: %s\n' "$COMMAND" >&2
+    exit 2
+    ;;
+esac
+
+exit 0
+```
+
+#### 示例 3：`PostToolUse` 写后自动 Lint 并反馈模型修复（Python）
+
+挂在 `Write|Edit|apply_patch` 之后，检查刚修改的 Python 文件；若 `ruff` 报错，则返回 `decision: "block"` 与诊断输出，促使模型立即修复：
+
+```python
+#!/usr/bin/env python3
+"""PostToolUse hook: 编辑 Python 文件后自动运行 ruff 检查。"""
+import json
+import subprocess
+import sys
+
+def main() -> None:
+    payload = json.load(sys.stdin)
+    tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
+    file_path = tool_input.get("file_path") or tool_input.get("path") or ""
+    if not isinstance(file_path, str) or not file_path.endswith(".py"):
+        return
+
+    proc = subprocess.run(
+        ["ruff", "check", file_path],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        diag = (proc.stdout + proc.stderr).strip()[:4000]
+        print(json.dumps({
+            "decision": "block",
+            "reason": f"ruff 检查未通过，请先修复以下问题：\n{diag}",
+        }, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+```
+
+#### 示例 4：`Stop` 质量门禁与防死循环续跑（Python）
+
+结合 Grok Build [`stop-verify.sh`](../../../references/grok-build/crates/codegen/xai-grok-hooks/examples/hooks/bin/stop-verify.sh) 与 Claude Code / Codex 的 `stop_hook_active` 协议：先过滤非正常回合结束（如 Grok Build 的 `shutdown` 观测触发）并检查 `stop_hook_active` 防止无限续跑，再运行测试套件决定是否放行停止：
+
+```python
+#!/usr/bin/env python3
+"""Stop hook: 回合结束前验证测试通过，否则阻断停止让模型继续修复。"""
+import json
+import subprocess
+import sys
+
+def main() -> None:
+    payload = json.load(sys.stdin)
+
+    # Grok Build 在会话关闭时会以 reason="shutdown"/"channel_closed" 补发观测事件
+    reason = payload.get("reason")
+    if reason and reason != "end_turn":
+        return
+
+    # 防止无限循环：若上一轮已由 Stop hook 触发过续跑，本次直接放行
+    if payload.get("stop_hook_active") or payload.get("stopHookActive"):
+        return
+
+    proc = subprocess.run(["pytest", "-q"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        tail = (proc.stdout + proc.stderr).strip()[-3000:]
+        print(json.dumps({
+            "decision": "block",
+            "reason": f"测试尚未通过，请根据以下输出继续修复：\n{tail}",
+        }, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+```
+
+#### 示例 5：`SessionStart` 环境初始化与动态上下文注入（Bash）
+
+演示两个典型能力：① 在 Claude Code 中向 `$CLAUDE_ENV_FILE` 写入 `export` 语句，使后续所有 `Bash` 工具自动继承虚拟环境；② 通过 `hookSpecificOutput.additionalContext` 把当前 Git 分支与工作区脏状态注入模型初始上下文（适用于 Claude Code 与 Codex；注：Grok Build 中 `SessionStart` 为纯观测事件，会忽略 stdout 上下文）：
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Claude Code 专用：向 CLAUDE_ENV_FILE 导出环境变量，供后续 Bash 工具复用
+if [ -n "${CLAUDE_ENV_FILE:-}" ] && [ -f ".venv/bin/activate" ]; then
+  echo 'export VIRTUAL_ENV="'"$PWD"'/.venv"' >> "$CLAUDE_ENV_FILE"
+  echo 'export PATH="'"$PWD"'/.venv/bin:$PATH"' >> "$CLAUDE_ENV_FILE"
+fi
+
+# 2. 向模型注入动态仓库状态上下文（Claude Code / Codex 生效）
+BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
+DIRTY=$(git status --short 2>/dev/null | wc -l | tr -d ' ')
+
+python3 - "$BRANCH" "$DIRTY" <<'PY'
+import json, sys
+branch, dirty = sys.argv[1], sys.argv[2]
+print(json.dumps({
+    "hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": f"当前 Git 分支：{branch}；未提交变更文件数：{dirty}。"
+    }
+}, ensure_ascii=False))
+PY
+```
+
+> 使用以上脚本前记得赋予可执行权限（`chmod +x <script>`），并在 `PreToolUse` / `Stop` 等高耗时脚本中按需调大配置里的 `timeout`（单位：秒），防止因超时触发默认 Fail-Open。
+
+---
+
 ## 7. 对 `nanoPyCodeAgent` 的架构启示
 
 结合 `nanoPyCodeAgent` 当前的纯 Python 精简结构（`agent.py`、`permissions.py`、`reviewers.py`、`event_journal.py`、`settings.py`），如果未来为本仓库引入 Hook 机制，上述六项目经验指向一套清晰且克制的分阶段路线：
