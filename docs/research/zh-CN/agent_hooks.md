@@ -87,6 +87,10 @@
 
 ### 3.3 生命周期挂载点统一视图
 
+为了从不同视角看清各 Code Agent 的事件触发时机，本节依次提供三种互补视图：**宏观主干图**（看整体闭环）、**时间轴对齐矩阵**（横向对比同一时刻六家各自叫什么、能做什么）、以及**跨角色时序图**（看清 `User` / `Agent Loop` / `LLM` / `Approval & Guard` / `Tool` 之间的因果顺序与门禁差异）；各项目内部更细粒度的嵌套分支与旁路事件，则在 [第 4 节](#4-各项目-hook-机制深度剖析) 为每个项目单独绘制纵向生命周期流程图。
+
+#### 3.3.1 宏观执行主干
+
 尽管各项目事件命名与粒度不同，但核心挂载点都落在同一条 Agent 执行主干上：
 
 ```mermaid
@@ -106,6 +110,134 @@ flowchart LR
     M --> G
     G -- "阻断 / 注入续跑" --> C
     G -- "放行收敛" --> K
+```
+
+#### 3.3.2 生命周期阶段 × 六项目事件对齐矩阵
+
+下表**纵轴严格按一次会话从生到死的执行顺序排列**，**横轴对齐六个项目**。**竖着读**可速览单个 Agent 的完整时间线，**横着读**可直接对比同一时机六家的颗粒度与能力差异。
+
+> 图例：`⛔` 可阻断 / 取消 / 强制续跑；`✏️` 可改写输入输出或注入上下文/环境；`👁` 纯观测 / 通知；`—` 无对应 Hook。
+
+| 执行阶段 | Claude Code | Codex | Grok Build | Pi | OpenCode V2 | DeepSeek Harness（DSH） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. 启动与信任初始化** | `Setup` ✏️ *(初始化/维护)*；工作区信任弹窗 | 逐 Hook SHA-256 审批 + 插件目录树哈希校验 | 文件夹信任检查 | `project_trust` ⛔ → `resources_discover` ✏️ | 13 域 `*.transform` ✏️ *(惰性同步重放)* | `agent/created` ⛔ *(抛错中止创建)* |
+| **2. 会话建立 / 恢复 / 分叉** | `SessionStart` ✏️ *(含 `CLAUDE_ENV_FILE`)* | `SessionStart` ⛔✏️ *(可中止回合)* | `SessionStart` 👁 *(后台异步，不阻塞建会话)* | `session_start` 👁；分叉/切换前 `session_before_fork/switch` ⛔ | `session.fork` 👁 | `session/created` ⛔ *(抛错回滚)* |
+| **3. 用户输入提交** | `UserPromptSubmit` ⛔✏️ | `UserPromptSubmit` ⛔✏️ *(含中途 steer)* | `UserPromptSubmit` ⛔ *(仅人类主会话可阻断)* | `input` ⛔✏️ *(可吞掉或链式改写)*；`user_bash` ⛔✏️ | `session.prompt` ✏️ *(可改写/设 `steer`)* | `agent/inbox/inserted` → `claimed` / `discarded` 👁 |
+| **4. 轮次启动与上下文组装** | — *(由 `SessionStart`/`UserPromptSubmit` 注入)* | `PreModelRequest` 👁 *(每次模型尝试前)* | — | `before_agent_start` ✏️ → `agent_start` 👁 → `turn_start` 👁 → `context` ✏️ → `context_with_system` ✏️ | `session.experimental.model.resolve` ✏️ → `session.context` ✏️ | `system-prompt/assemble` ✏️ → `agent/pre-step` ⛔✏️ → `agent/request` ✏️ *(弃用)* |
+| **5. 传输层与模型调用** | `PostSamplingHook` 👁 *(仅内部)* | `PostModelRequest` 👁 *(完成后，可计预算)* | — | `before_provider_headers` ✏️ → `before_provider_request` ✏️ → `after_provider_response` 👁 → `provider_stream_event` 👁 | `aisdk.sdk/language` ✏️ → `session.model.request` ✏️ → `session.http.request/response` ✏️ 或 `ws.*` ✏️ → `session.retry` ✏️ | `llm-pi-ai/request-headers` ✏️ → `llm/stream` ✏️ → `agent/assistant-stream` 👁 → `agent/request-error` ✏️ *(步内重试)* |
+| **6. 消息流与缓存决策** | — | — | — | `message_start/update` 👁 → `message_end` ✏️；`cache_warming_decision` ✏️ | `session.title` ✏️ / `session.generate` ✏️ | `session/event` 👁 |
+| **7. 工具调用前拦截** | `PreToolUse` ⛔✏️ *(支持 `if` 预过滤)* | `PreToolUse` ⛔✏️ *(支持 `updatedInput`)* | `PreToolUse` ⛔✏️ *(校验失败 Fail-Closed)* | `tool_execution_start` 👁 → `tool_call` ⛔✏️ *(异常 Fail-Closed)* | `tool.execute.before` ⛔✏️ *(可改参/重定向工具)* | `tools/pre-execute` ⛔ *(参数已 `deepFreeze` 不可改)*；`fs/*-intent` ✏️ |
+| **8. 权限审批与不可绕过守卫** | `settings` 规则复核 → `PermissionRequest` ⛔✏️；自动分类拒权触发 `PermissionDenied` 👁 | `PermissionRequest` ⛔ *(在 Guardian/弹窗前)* | Plan 门禁 + `PermissionManager` → 拒权触发 `PermissionDenied` 👁 | *(由扩展在 `tool_call` 内自行弹窗实现)* | 静态/托管 `deny` → `permission.evaluate` ⛔✏️ → 托管 `auto` 限制 | `approval/request` ⛔ → **`ctx.tools.guard` ⛔** *(单调链，仅能拒绝/弃权)* |
+| **9. 工具实际执行包裹** | — | — | — | `tool_execution_update` 👁 *(流式进度)* | `shell.create.before` ✏️ *(Shell 启动前改参/环境)* | `tools/execute` ✏️ *(洋葱环绕，融汇 `signal`)* |
+| **10. 工具调用后处理** | 成功：`PostToolUse` ⛔✏️ *(MCP 可改输出)*；失败：`PostToolUseFailure` 👁 | 仅成功：`PostToolUse` ⛔✏️ *(失败不触发)* | 成功：`PostToolUse` ⛔✏️ *(仅改模型视图)*；失败：`PostToolUseFailure` ✏️ *(仅上下文)* | `tool_result` ✏️ *(字段链式合并)* → `tool_execution_end` 👁 | `tool.execute.after` ✏️ *(成功与失败均触发)* | `tools/post-execute` ⛔✏️ *(含拒绝/报错)* → `tools/result` 👁 *(终态观测)* |
+| **11. 正常回合收敛门禁** | `Stop` ⛔ → *(团队模式)* `TeammateIdle` ⛔ | `Stop` ⛔ → *(放行后异步)* `AfterAgent` 👁 | `Stop` ⛔ *(单回合最多续跑 8 次)* | `turn_end` ✏️ → `agent_end` 👁 → `agent_before_settle` ✏️ → `agent_settled` 👁 | `session.experimental.idle` ⛔ *(调用 `synthetic` 续跑)* | `agent/turn-stopping` ⛔ *(调用 `agent.steer` 续跑)* |
+| **12. 异常 / 中断回合结束** | `StopFailure` 👁 *(API 错误，替代 `Stop`)* | `Interrupt` 👁 *(用户中断)* | `StopFailure` 👁 *(API 错误)* / `StopCancelled` 👁 *(中断/拒权/达上限，异步队列)* | `agent_settled` 👁 *(`aborted: true`，跳过 `before_settle`)* | *(跳过 `experimental.idle`)* | `agent/error` 👁；`workspace/session-stop` 👁 |
+| **13. 子代理与任务协作** | `SubagentStart` ✏️ / `SubagentStop` ⛔；`TaskCreated` ⛔ / `TaskCompleted` ⛔ | `SubagentStart` ✏️ / `SubagentStop` ⛔ | `SubagentStart` 👁 / `SubagentStop` ⛔ *(最多续跑 8 次)* | *(由扩展自定义或组合)* | *(子会话共享 `session.*` 通道)* | `subagent/start` 👁 / `subagent/end` 👁 *(作用域继承)* |
+| **14. 上下文压缩** | `PreCompact` ✏️ → `PostCompact` 👁 | `PreCompact` ⛔ → `PostCompact` ⛔ → *(自动压缩后)* `SessionStart(compact)` | `PreCompact` 👁 → `PostCompact` 👁 | `session_before_compact` ⛔✏️ → `session_compact` 👁 / `session_compact_failed` 👁 | `session.compaction` ✏️ *(可赋值 `result` 短路)* | `compaction/summary-error` ✏️ *(压缩失败恢复重试)* |
+| **15. 旁路环境 / 配置 / UI** | `CwdChanged` ✏️、`FileChanged` ✏️、`ConfigChange` ⛔、`InstructionsLoaded` 👁、`WorktreeCreate/Remove` ✏️、`Elicitation*` ⛔✏️、`Notification` 👁 | — *(无文件/目录监听事件)* | `Notification` 👁；Pager 独立通知 Hook | `session_before_tree`/`session_tree`、`model_select`、`thinking_level_select`、`ui_prompt_start/end`、`mcp_servers_change` | `experimental.push.send` ⛔✏️；`ctx.event.subscribe` 👁 *(异步总线)* | `working-directory/access`、`fs/observed`、`tools/change`、`webserver/*`、`workspace/session-archived` |
+| **16. 会话销毁** | `SessionEnd` 👁 *(默认 1.5s)* | `SessionEnd` 👁 *(默认 1s，不支持 MCP)* | 补发观测 `Stop(shutdown)` → `SessionEnd` 👁 *(默认 1.5s)* | `session_shutdown` 👁 | 插件 `Scope` 自动释放 | `agent/disposed` 👁 → `session/disposed` 👁；`session/flush` |
+
+#### 3.3.3 跨角色交互时序图
+
+流程图擅长看全局路径，而**时序图（`sequenceDiagram`）**最擅长看清 **`User`、`Agent Loop`、`LLM`、`Permission / Guard`、`Tool`** 五个角色之间“谁调用谁、谁在等谁、循环包在哪里”。
+
+**图 A：标准 Code Agent 单回合跨角色交互骨架**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User / Host
+    participant A as Agent Loop
+    participant L as LLM / Provider
+    participant G as Permission & Guard
+    participant T as Tool / Shell
+
+    Note over U,A: 会话启动阶段：SessionStart / Setup / project_trust / agent/created
+    U->>A: 提交用户输入
+    A->>A: 【输入门禁】UserPromptSubmit / input / session.prompt
+    alt 被阻断或吞掉 (block / handled)
+        A-->>U: 拒绝本次输入，不进入模型循环
+    else 放行 (可附加 additionalContext / 改写)
+        loop 回合主循环（直至正常收敛或异常终止）
+            A->>A: 【上下文组装】before_agent_start / context / agent/pre-step / session.context
+            A->>L: 【请求前】PreModelRequest / before_provider_request / llm/stream / http.request
+            alt 模型调用失败 (API Error / Rate Limit)
+                L-->>A: Error
+                A->>A: 【重试判定】session.retry / agent/request-error
+                Note right of A: 若重试耗尽：触发 StopFailure / agent/error 并退出循环
+            else 模型返回成功
+                L-->>A: 【响应/流式】PostModelRequest / after_provider_response / assistant-stream
+                opt 模型请求调用工具（可多次/并行）
+                    A->>G: 【工具前拦截】PreToolUse / tool_call / tool.execute.before / tools/pre-execute
+                    G->>G: 【权限与守卫】PermissionRequest / permission.evaluate / approval/request → tools.guard
+                    alt 被 Hook、策略或人工拒绝
+                        G-->>A: Deny (触发 PermissionDenied 或走 PostToolUseFailure / tools/post-execute)
+                    else 放行（可能已改写参数）
+                        G->>T: 【执行包裹】tools/execute / shell.create.before / user_bash
+                        T-->>A: 工具返回（成功或报错）
+                        A->>A: 【工具后处理】PostToolUse / PostToolUseFailure / tool_result / tool.execute.after
+                    end
+                    Note over A,L: 工具结果写回上下文，进入下一轮 LLM 推理
+                end
+                opt 本步无工具调用，准备结束回合
+                    A->>A: 【收敛门禁】Stop / turn_end / experimental.idle / agent/turn-stopping
+                    alt Hook 阻断并注入反馈 / steer（受防死循环上限约束）
+                        Note right of A: 将反馈注入上下文，继续下一轮 loop
+                    else 放行收敛
+                        A-->>U: 结束回合（触发 AfterAgent / agent_settled / TeammateIdle）
+                    end
+                end
+            end
+        end
+    end
+    Note over U,A: 会话退出阶段：SessionEnd / session_shutdown / session/disposed
+```
+
+**图 B：关键差异聚焦——工具审批与“不可绕过守卫”四家时序对比**
+
+各项目最容易混淆的时机差异集中在**“工具调用前拦截”与“系统安全审批”的先后顺序**。下图直接对比四种代表性设计，展示为什么 Hook 抢先返回 `allow` 仍无法击穿系统红线：
+
+```mermaid
+sequenceDiagram
+    participant H as User / Policy Hook
+    participant P as Core Permission / Static Policy
+    participant U as Human / Auto Reviewer
+    participant G as Monotonic Guard (不可绕过)
+    participant T as Tool Execution
+
+    rect rgba(120, 120, 120, 0.08)
+        Note over H,T: 1. Claude Code：Hook 在前，但 allow 必须经 settings.json 复核
+        H->>P: ① PreToolUse (allow / deny / ask / updatedInput)
+        Note right of P: 若 PreToolUse=allow，仍须复核 settings.json 的 deny/ask
+        P->>H: ② 若需弹窗审批：触发 PermissionRequest (可代答 allow/deny)
+        P->>U: ③ 若未决：人工弹窗或自动分类器（被分类器拒权 → PermissionDenied）
+        U->>T: ④ 执行工具 → PostToolUse / PostToolUseFailure
+    end
+
+    rect rgba(120, 120, 120, 0.08)
+        Note over H,T: 2. Codex：PreToolUse 拒/改参 → PermissionRequest 位于 Guardian/弹窗之前
+        H->>P: ① PreToolUse (deny 或 allow+updatedInput；禁改环境选择器)
+        P->>H: ② 若需审批：先触发 PermissionRequest (Environment Hook 禁 allow；needs_verdict 禁跳过)
+        H->>U: ③ 若未决：Guardian 自动审查或人工审批
+        U->>T: ④ 执行工具 → 仅成功时触发 PostToolUse
+    end
+
+    rect rgba(120, 120, 120, 0.08)
+        Note over H,T: 3. OpenCode V2：先修参/重定向，执行体内再走“托管 deny → Hook → 托管 auto”夹心门禁
+        H->>T: ① tool.execute.before (修参/重定向工具，或抛 Tool.Error 拒绝)
+        T->>P: ② 工具体内调用 ctx.ask：先短路基础 deny 与托管 tool.use deny
+        P->>H: ③ 触发 permission.evaluate (修改 allow/ask/deny)
+        H->>G: ④ 强制执行托管 experimental.tool.auto 限制（ConfigPolicyPlugin 末位兜底）
+        G->>T: ⑤ shell.create.before → 执行 → tool.execute.after (成败均触发)
+    end
+
+    rect rgba(120, 120, 120, 0.08)
+        Note over H,T: 4. DeepSeek Harness：参数先 deepFreeze，单调 Guard 压轴（无 allow 返回值）
+        H->>U: ① tools/pre-execute (waterfall，参数已冻结不可改；返回 allow/deny/ask)
+        U->>G: ② 若为 ask：路由 approval/request（无应答器则 Fail-Closed）
+        G->>T: ③ ctx.tools.guard 单调链（只能拒绝或弃权，彻底杜绝顺序绕过）
+        T->>T: ④ tools/execute → tools/post-execute → tools/result
+    end
 ```
 
 ### 3.4 六大关键架构设计权衡
@@ -162,6 +294,63 @@ Claude Code 是声明式 Hook 协议的事实定义者，在本次核验快照�
 - **五层配置合并**：按 `userSettings`（`~/.claude/settings.json`）→ `projectSettings`（`.claude/settings.json`）→ `localSettings`（`.claude/settings.local.json`）→ `flagSettings`（`--settings`）→ `policySettings`（远端托管 > MDM > `managed-settings.json` + `managed-settings.d/*.json` > Windows HKCU）合并数组并去重（[constants.ts](../../../references/claude-code/src/utils/settings/constants.ts)、[settings.ts](../../../references/claude-code/src/utils/settings/settings.ts)）。
 - **三类扩展挂载点**：运行时由 `getHooksConfig`（[hooks.ts](../../../references/claude-code/src/utils/hooks.ts)）按顺序汇总三部分：启动时通过 `captureHooksConfigSnapshot()` 冻结的配置快照（[hooksConfigSnapshot.ts](../../../references/claude-code/src/utils/hooks/hooksConfigSnapshot.ts)）、全局注册表 `STATE.registeredHooks`（插件 `hooks/hooks.json` + SDK `callback` + 内部回调）、以及 `appState.sessionHooks`（Skill 与 Subagent Markdown frontmatter 注入的会话级 Hook，[registerSkillHooks.ts](../../../references/claude-code/src/utils/hooks/registerSkillHooks.ts)、[registerFrontmatterHooks.ts](../../../references/claude-code/src/utils/hooks/registerFrontmatterHooks.ts)）。
 - **去重策略**：按 `pluginRoot/skillRoot` 命名空间 + 类型特定签名（如 `command` 的 `shell + command + if`）去重，后声明者胜出；不同插件共享 `${CLAUDE_PLUGIN_ROOT}/hook.sh` 不会碰撞，而 `user`/`project`/`local` 重复声明的同一命令会折叠为一次执行。
+
+#### 事件触发时机全景图
+
+> 图例：`⛔` 可阻断 / 取消 / 续跑；`✏️` 可改写或注入上下文/环境；`👁` 纯观测 / 通知。
+
+```mermaid
+flowchart TD
+    cc_boot(["启动 / 工作区信任检查"]) --> cc_setup["Setup ✏️<br/>(--init / --maintenance，含 CLAUDE_ENV_FILE)"]
+    cc_setup --> cc_ss["SessionStart ✏️<br/>(startup / resume / clear / compact)"]
+    cc_ss --> cc_ups{"UserPromptSubmit ⛔✏️<br/>(斜杠解析后、入模型前)"}
+    cc_ups -- "Exit 2 / block" --> cc_drop(["擦除提示词，中止本轮"])
+
+    subgraph cc_turn ["回合主循环（Turn）"]
+        cc_llm["LLM 采样推理<br/>(完成后触发内部 PostSamplingHook 👁)"]
+        cc_sf["StopFailure 👁<br/>(替代 Stop 防死循环)"]
+        cc_stop{"Stop ⛔<br/>(传入 stop_hook_active)"}
+        cc_ti{"TeammateIdle ⛔"}
+
+        subgraph cc_tool ["单次工具调用（Tool Call）"]
+            cc_ptu{"PreToolUse ⛔✏️<br/>(matcher + if 预过滤 / updatedInput)"}
+            cc_ptu -- "deny / Exit 2" --> cc_rej["拒绝执行并反馈模型"]
+            cc_ptu -- "allow / ask / 无裁决" --> cc_pol{"settings.json<br/>deny / ask 规则复核"}
+            cc_pol -- "需要审批" --> cc_pr{"PermissionRequest ⛔✏️<br/>(首答裁定 allow / deny)"}
+            cc_pr -- "未决且自动分类器拒绝" --> cc_pd["PermissionDenied 👁<br/>(可返回 retry: true)"]
+            cc_pr -- "deny" --> cc_rej
+            cc_pol -- "放行" --> cc_exec["执行工具"]
+            cc_pr -- "allow" --> cc_exec
+            cc_exec -- "成功" --> cc_post["PostToolUse ⛔✏️<br/>(可改 MCP 输出 / 注入反馈)"]
+            cc_exec -- "失败或中断" --> cc_postf["PostToolUseFailure 👁<br/>(可注入上下文/反馈)"]
+        end
+
+        cc_llm -- "API 报错" --> cc_sf
+        cc_llm -- "产生工具调用" --> cc_ptu
+        cc_rej --> cc_llm
+        cc_pd --> cc_llm
+        cc_post --> cc_llm
+        cc_postf --> cc_llm
+
+        cc_llm -- "无待执行工具" --> cc_stop
+        cc_stop -- "Exit 2 / block 续跑" --> cc_llm
+        cc_stop -- "放行（团队协作模式）" --> cc_ti
+        cc_ti -- "阻断继续工作" --> cc_llm
+    end
+
+    cc_ups -- "放行 + 注入上下文" --> cc_llm
+    cc_ti -- "进入空闲 / 退出" --> cc_se(["SessionEnd 👁<br/>(默认 1.5s，清理会话级 Hook)"])
+    cc_sf --> cc_se
+
+    subgraph cc_side ["旁路 / 按需事件（非主干固定顺序）"]
+        direction TB
+        cc_s1["压缩：PreCompact ✏️ (仅拼装指令) → PostCompact 👁"]
+        cc_s2["子代理：SubagentStart ✏️ → (子代理独立循环) → SubagentStop ⛔"]
+        cc_s3["任务：TaskCreated ⛔ (阻断即删除任务) · TaskCompleted ⛔"]
+        cc_s4["环境与配置：CwdChanged ✏️ · FileChanged ✏️ (watchPaths) · ConfigChange ⛔ (policy 不可阻断) · InstructionsLoaded 👁 · WorktreeCreate ✏️ / WorktreeRemove 👁"]
+        cc_s5["交互与扩展入口：Elicitation ⛔✏️ → ElicitationResult ⛔✏️ · Notification 👁 · StatusLine · FileSuggestion"]
+    end
+```
 
 #### 27 个标准事件语义（及非 `HOOK_EVENTS` 入口）
 完整事件列表定义于 [coreSchemas.ts](../../../references/claude-code/src/entrypoints/sdk/coreSchemas.ts)，逐事件语义如下：
@@ -227,6 +416,63 @@ Codex 的 Hook 引擎独立封装在 `codex-rs/hooks` crate 中，设计重点�
 - **Feature 开关**：`Feature::CodexHooks`（配置键 `hooks`，旧别名 `codex_hooks`），已为 `Stage::Stable` 且默认开启（[features/src/lib.rs](../../../references/codex/codex-rs/features/src/lib.rs)）。关闭时仍保留内部白名单 `builtin` 插件 Hook。
 - **分层发现与去重策略**：按 `Managed Requirements` → 启用的 `ConfigLayerStack`（`PackagedDefaults` → `Mdm` → `System` → `EnterpriseManaged` → `User` → `Project` → `SessionFlags` → `LegacyManaged`）→ 启用插件 → 运行时动态覆盖（远端 `Environment` Hook 与 `ExecutorScoped` 清理 Hook）顺序追加，**普通 Hook 不做去重**（全部执行，[discovery.rs](../../../references/codex/codex-rs/hooks/src/engine/discovery.rs)、[dispatcher.rs](../../../references/codex/codex-rs/hooks/src/engine/dispatcher.rs)）。每层可写 `hooks.json` 或 `config.toml` 的 `[hooks]`（同时非空时两者都加载并发出警告）；链接 Git Worktree 会把项目 Hook 目录重定向回**主工作树根的 `.codex/`**（[config/src/loader/mod.rs](../../../references/codex/codex-rs/config/src/loader/mod.rs)）。
 
+#### 事件触发时机全景图
+
+```mermaid
+flowchart TD
+    cx_boot(["启动：逐 Hook SHA-256 审批<br/>与插件目录树完整性校验"]) --> cx_ss{"SessionStart ⛔✏️<br/>(startup / resume / clear / compact / fork)"}
+    cx_ss -- "continue: false" --> cx_abort(["中止当前回合"])
+    cx_ss -- "放行 + developer 上下文" --> cx_ups{"UserPromptSubmit ⛔✏️<br/>(初始输入或中途 steering 落盘前)"}
+    cx_ups -- "block / Exit 2 / continue: false" --> cx_abort
+
+    subgraph cx_turn ["回合主循环（Turn）"]
+        cx_pmr["PreModelRequest 👁<br/>(每次 sampling / compaction 尝试前)"]
+        cx_pmr --> cx_llm["LLM 调用"]
+        cx_llm --> cx_postmr["PostModelRequest 👁<br/>(完成/失败/取消；MCP 可计预算)"]
+        cx_int["Interrupt 👁<br/>(仅根会话，1s–3s)"]
+        cx_stop{"Stop ⛔<br/>(根会话收敛门禁)"}
+        cx_aa["AfterAgent 👁<br/>(传统 notify，异步 fire-and-forget)"]
+        cx_done["立即停止（压制 AfterAgent）"]
+
+        subgraph cx_tool ["单次工具调用（Tool Call）"]
+            cx_ptu{"PreToolUse ⛔✏️<br/>(deny 或 allow + updatedInput；禁改环境选择器)"}
+            cx_ptu -- "deny / Exit 2" --> cx_rej["拒绝执行并反馈模型"]
+            cx_ptu -- "放行 / 已改参" --> cx_need{"是否需要审批？"}
+            cx_need -- "是" --> cx_pr{"PermissionRequest ⛔<br/>(在 Guardian / 人工弹窗之前；任意 Deny 胜出)"}
+            cx_pr -- "deny / Exit 2" --> cx_rej
+            cx_pr -- "未决" --> cx_guard["Guardian 自动审查 / 人工审批"]
+            cx_guard -- "拒绝" --> cx_rej
+            cx_guard -- "放行" --> cx_exec["执行工具"]
+            cx_pr -- "allow (非 Environment 且非 needs_verdict)" --> cx_exec
+            cx_need -- "否" --> cx_exec
+            cx_exec -- "成功" --> cx_post["PostToolUse ⛔✏️<br/>(可替换反馈；失败不触发)"]
+            cx_exec -- "失败" --> cx_err["直接返回工具错误（跳过 PostToolUse）"]
+        end
+
+        cx_postmr -- "用户中断 (TurnAbortReason::Interrupted)" --> cx_int
+        cx_postmr -- "产生工具调用" --> cx_ptu
+        cx_rej --> cx_pmr
+        cx_post --> cx_pmr
+        cx_err --> cx_pmr
+
+        cx_postmr -- "无后续工具调用" --> cx_stop
+        cx_stop -- "block / Exit 2 (置 stop_hook_active=true)" --> cx_pmr
+        cx_stop -- "放行且非 continue: false" --> cx_aa
+        cx_stop -- "continue: false" --> cx_done
+    end
+
+    cx_ups -- "放行 + 附加消息" --> cx_pmr
+    cx_aa --> cx_se(["SessionEnd 👁<br/>(根会话关闭 MCP/exec 后清理，不支持 mcp_tool)"])
+    cx_done --> cx_se
+    cx_int --> cx_se
+
+    subgraph cx_side ["旁路 / 按需事件（非主干固定顺序）"]
+        direction TB
+        cx_s1["压缩：PreCompact ⛔ → (Pre/PostModelRequest) → PostCompact ⛔ → 回合内自动压缩后补发 SessionStart(compact)"]
+        cx_s2["子代理：SubagentStart ✏️ (跳过内部系统子代理) → (子代理独立循环) → SubagentStop ⛔"]
+    end
+```
+
 #### 14 个标准事件语义（及传统 `AfterAgent`/`notify`）
 定义于 [codex-rs/hooks/src/lib.rs](../../../references/codex/codex-rs/hooks/src/lib.rs)，其中 9 个事件支持 Matcher（工具匹配内置别名映射：`exec_command` → `Bash`，`apply_patch` 附加 `Write`/`Edit`，`spawn_agent` 附加 `Agent`，MCP 工具为 `mcp__<server>__<tool>`，[hook_names.rs](../../../references/codex/codex-rs/core/src/tools/hook_names.rs)），其余 5 个忽略 Matcher：
 
@@ -274,6 +520,56 @@ Grok Build 在 `xai-grok-hooks` 中构建了高度贴近 Claude Code 与 Cursor 
 - **去重键**：`(canonical_event, command_raw, url_raw, configured_matcher)`，冲突时高权威等级胜出，同级先声明者胜出。
 - **双向别名兼容**：事件键同时支持 `snake_case`、`PascalCase`、`camelCase` 以及 Cursor 事件名（如 `beforeSubmitPrompt`、`beforeShellExecution`、`afterFileEdit`）；工具 Matcher 通过 [claude_alias.rs](../../../references/grok-build/crates/codegen/xai-grok-tools/src/types/claude_alias.rs) 自动做 Claude ⇄ Grok 工具名双向扩展（如 `Bash` ⇄ `run_terminal_command`，`Edit`/`Write` ⇄ `search_replace`/`hashline_edit`）。
 
+#### 事件触发时机全景图
+
+```mermaid
+flowchart TD
+    gb_boot(["会话新建（trusted_folders 校验）"]) --> gb_ss["SessionStart 👁<br/>(spawn_local 后台异步，不阻塞 session/new)"]
+    gb_boot --> gb_ups{"UserPromptSubmit ⛔<br/>(兼容 beforeSubmitPrompt；合成/子代理仅观测)"}
+    gb_ups -- "人类主会话 block / Exit 2" --> gb_drop(["拒绝提示词且不入历史，暂停排队输入"])
+
+    subgraph gb_turn ["回合主循环（Turn）"]
+        gb_llm["LLM 推理"]
+        gb_stop{"Stop ⛔<br/>(单回合最多续跑 8 次)"}
+        gb_sf["StopFailure 👁<br/>(异步 FIFO TurnEndQueue)"]
+        gb_sc["StopCancelled 👁<br/>(异步 FIFO TurnEndQueue)"]
+
+        subgraph gb_tool ["单次工具调用（Tool Call）"]
+            gb_ptu{"PreToolUse ⛔✏️<br/>(首拒短路 / ask / updatedInput 校验失败 Fail-Closed)"}
+            gb_ptu -- "deny / Exit 2 / 校验失败" --> gb_rej["阻断调用"]
+            gb_ptu -- "放行 / ask (强制确认)" --> gb_pm{"Plan 编辑门禁 +<br/>PermissionManager"}
+            gb_pm -- "PolicyDeny / 用户 Reject" --> gb_pd["PermissionDenied 👁<br/>(Cancelled 不触发)"]
+            gb_pm -- "放行" --> gb_exec["执行工具"]
+            gb_exec -- "Ok 且非 MCP 错误<br/>(含非零退出内置 Shell)" --> gb_post["PostToolUse ⛔✏️<br/>(updatedToolOutput 仅改模型视图)"]
+            gb_exec -- "MCP 错误或硬 Err" --> gb_postf["PostToolUseFailure ✏️<br/>(仅递送 additionalContext)"]
+        end
+
+        gb_llm -- "产生工具调用" --> gb_ptu
+        gb_rej --> gb_llm
+        gb_pd --> gb_llm
+        gb_post --> gb_llm
+        gb_postf --> gb_llm
+
+        gb_llm -- "正常完成（三者互斥）" --> gb_stop
+        gb_stop -- "block / Exit 2 / additionalContext" --> gb_llm
+        gb_llm -- "API 报错" --> gb_sf
+        gb_llm -- "中断 / 拒权 / 达上限" --> gb_sc
+    end
+
+    gb_ups -- "放行" --> gb_llm
+    gb_stop -- "放行 / continue: false" --> gb_end_prep["会话销毁：合入未完成 SessionStart<br/>→ 补发观测 Stop(shutdown/channel_closed)"]
+    gb_sf --> gb_end_prep
+    gb_sc --> gb_end_prep
+    gb_end_prep --> gb_se(["SessionEnd 👁<br/>(默认 1.5s，上限 60s)"])
+
+    subgraph gb_side ["旁路 / 按需事件（非主干固定顺序）"]
+        direction TB
+        gb_s1["压缩：PreCompact 👁 → PostCompact 👁 (manual / auto)"]
+        gb_s2["子代理：SubagentStart 👁 → (子代理独立循环) → SubagentStop ⛔ (同样受 8 次续跑上限)"]
+        gb_s3["通知：Notification 👁 (permission_prompt / agent_error / idle_prompt) · Pager 独立通知 Hook"]
+    end
+```
+
 #### 15 个规范事件语义
 定义于 [xai-grok-hooks/src/event.rs](../../../references/grok-build/crates/codegen/xai-grok-hooks/src/event.rs)，除 `UserPromptSubmit` 与 `Stop` 忽略 Matcher 外，其余 13 个事件均支持 Matcher：
 
@@ -318,6 +614,67 @@ Pi 将早期的独立 `hooks/` 与 `tools/` 合并为统一的 **Extensions** �
 - **统一扩展模型**：每个扩展是一个导出默认工厂函数 `(pi: ExtensionAPI) => void | Promise<void>` 的 TS/JS 模块，通过 `jiti` 在进程内即时转译加载（编译二进制中通过 `jiti/static` 与虚拟模块表共享宿主依赖，无需用户手动构建，[loader.ts](../../../references/pi/packages/coding-agent/src/core/extensions/loader.ts)）。
 - **事务性加载与全能力面**：工厂执行期间 `ExtensionAPI` 处于 `loading` 状态，注册动作暂存并在工厂成功返回后原子 `commit()`，抛错则 `discard()` 回滚。同一个扩展不仅可以通过 `pi.on(...)` 挂载事件 Hook，还能同时注册 LLM 工具、斜杠命令、快捷键、CLI 参数、自定义渲染器、Model Provider、虚拟模型、MCP 服务器以及跨扩展事件总线 `pi.events`（[types.ts](../../../references/pi/packages/coding-agent/src/core/extensions/types.ts)）。
 - **发现与优先级**：CLI `-e` → `settings.json` `packages` → `settings.json` `extensions` → 自动扫描 `<cwd>/.pi/extensions/`（需信任）与 `~/.pi/agent/extensions/` → 4 个内置扩展（`builtin:llama.cpp`、`codemode`、`tool-search`、`mcp`，后三者 `replaceable: true` 可被同名用户扩展静默替代）→ SDK 内联工厂（[package-manager.ts](../../../references/pi/packages/coding-agent/src/core/package-manager.ts)、[resource-loader.ts](../../../references/pi/packages/coding-agent/src/core/resource-loader.ts)）。
+
+#### 事件触发时机全景图
+
+```mermaid
+flowchart TD
+    pi_p1(["第一阶段启动：仅加载全局 / CLI -e 扩展"]) --> pi_trust{"project_trust ⛔<br/>(首个 yes / no 胜出)"}
+    pi_trust -- "trusted: yes" --> pi_p2["第二阶段：加载项目 .pi/extensions/"]
+    pi_trust -- "trusted: no" --> pi_ss
+    pi_p2 --> pi_ss["session_start 👁"]
+    pi_ss --> pi_res["resources_discover ✏️<br/>(累加 skill / prompt / theme 路径)"]
+
+    pi_res --> pi_in_type{"用户输入类型"}
+    pi_in_type -- "直接 ! Shell 命令" --> pi_ub["user_bash ⛔✏️<br/>(抛错 Fail-Closed，可接管 operations/result)"]
+    pi_in_type -- "普通提示词 / RPC / 扩展" --> pi_in{"input ⛔✏️<br/>(transform 链式改写 / handled 吞掉)"}
+    pi_in -- "handled" --> pi_idle_wait(["吞掉输入，等待下次输入"])
+
+    subgraph pi_run ["Agent 轮次（Agent Run）"]
+        pi_bas["before_agent_start ✏️<br/>(注入 message / 覆写 systemPrompt)"] --> pi_as["agent_start 👁"]
+        pi_ae["agent_end 👁"]
+        pi_abs{"agent_before_settle ✏️<br/>(可追加条目并设 continue: true)"}
+        pi_settled["agent_settled 👁<br/>(真正进入空闲态)"]
+
+        subgraph pi_turn ["单回合（Turn）"]
+            pi_ts["turn_start 👁"] --> pi_ctx["context ✏️ (不含 system)<br/>→ context_with_system ✏️"]
+            pi_ctx --> pi_http["cache_warming_decision ✏️<br/>→ before_provider_headers ✏️<br/>→ before_provider_request ✏️"]
+            pi_http --> pi_resp["after_provider_response 👁<br/>→ provider_stream_event 👁"]
+            pi_resp --> pi_msg["message_start 👁 → message_update 👁<br/>→ message_end ✏️ (锁定 role)"]
+            pi_te["turn_end ✏️<br/>(可行动边界：编辑草稿 entries 与 continue)"]
+
+            subgraph pi_tool ["单次工具调用（Tool Call）"]
+                pi_tes["tool_execution_start 👁"] --> pi_tc{"tool_call ⛔✏️<br/>(异常 Fail-Closed；可改 input / block / terminate)"}
+                pi_tc -- "放行" --> pi_exec["执行工具 → tool_execution_update 👁"]
+                pi_exec --> pi_tr["tool_result ✏️ (字段级链式合并)"]
+                pi_tc -- "block" --> pi_tee
+                pi_tr --> pi_tee["tool_execution_end 👁"]
+            end
+
+            pi_msg -- "含工具调用" --> pi_tes
+            pi_tee --> pi_te
+            pi_msg -- "无工具调用" --> pi_te
+        end
+
+        pi_as --> pi_ts
+        pi_te -- "有工具结果或 continue: true" --> pi_ts
+        pi_te -- "回合结束" --> pi_ae
+        pi_ae -- "未被中断" --> pi_abs
+        pi_abs -- "continue: true 续跑" --> pi_ts
+        pi_ae -- "被中断 (aborted: true)" --> pi_settled
+        pi_abs -- "放行" --> pi_settled
+    end
+
+    pi_in -- "continue / transform" --> pi_bas
+    pi_settled -- "退出 / 重载 / 切换 / 分叉" --> pi_shut(["session_shutdown 👁<br/>(触发 invalidate 失效旧上下文)"])
+
+    subgraph pi_side ["会话切换、压缩与 UI 旁路事件（41 事件其余部分）"]
+        direction TB
+        pi_s1["会话操作：session_before_switch ⛔ · session_before_fork ⛔ · session_before_tree ⛔✏️ → session_tree 👁 · session_info_changed 👁"]
+        pi_s2["压缩：session_before_compact ⛔✏️ (可替换压缩实现) → session_compact 👁 / session_compact_failed 👁"]
+        pi_s3["配置与交互：model_select 👁 · thinking_level_select 👁 · ui_prompt_start / ui_prompt_end 👁 · mcp_servers_change 👁"]
+    end
+```
 
 #### 41 个事件语义与六种组合模式
 `ExtensionRunner`（[runner.ts](../../../references/pi/packages/coding-agent/src/core/extensions/runner.ts)）按加载序与注册序**串行 `await`** 所有处理器，共支持 41 个 `ExtensionEvent`（[types.ts](../../../references/pi/packages/coding-agent/src/core/extensions/types.ts)），逐事件语义如下：
@@ -384,6 +741,60 @@ Pi 将早期的独立 `hooks/` 与 `tools/` 合并为统一的 **Extensions** �
 
 OpenCode V2（`packages/core` + `packages/plugin`）彻底重构了旧版 V1 “返回静态 `Hooks` 对象 + `Plugin.trigger(name, input, output)`” 的设计，演化为**三层正交的响应式插件架构**（双 API：面向普通开发者的 Promise API `@opencode/plugin` 与原生 Effect API `@opencode/plugin/effect`）。
 
+#### 事件触发时机全景图
+
+```mermaid
+flowchart TD
+    oc_boot(["五段激活顺序加载插件<br/>internal.pre → Sdk → Instance → User → internal.post(ConfigPolicyPlugin)"]) --> oc_tr["13 域 *.transform ✏️<br/>(读取领域状态时从初值同步重放；抛错则自动禁用该插件)"]
+    oc_tr --> oc_prompt["session.prompt ✏️<br/>(物化附件/技能并入队 SessionInbox 前改写或设 steer)"]
+
+    subgraph oc_turn ["会话主循环（Session Loop）"]
+        oc_mr["session.experimental.model.resolve ✏️<br/>(同 providerID 内动态选模型)"] --> oc_ctx["session.context ✏️<br/>(修改 system / messages / options / tools)"]
+        oc_idle{"session.experimental.idle ⛔<br/>(中断 / 失败 / 纯控制跳过)"}
+
+        subgraph oc_net ["模型与传输层（可按 providerID 过滤）"]
+            oc_sdk["aisdk.sdk ✏️ → aisdk.language ✏️<br/>→ session.model.request ✏️ (改 baseURL / headers)"]
+            oc_sdk -- "HTTP 传输" --> oc_http["session.http.request ✏️ (可赋值 response 短路)<br/>→ session.http.response ✏️"]
+            oc_sdk -- "WebSocket 传输" --> oc_ws["session.experimental.ws.handshake ✏️<br/>→ ws.send ✏️ / ws.receive ✏️"]
+            oc_http -- "步骤失败" --> oc_retry{"session.retry ✏️<br/>(改写 retry / delay)"}
+            oc_ws -- "步骤失败" --> oc_retry
+            oc_retry -- "retry: true" --> oc_sdk
+        end
+
+        subgraph oc_tool ["单次工具调用（直接 / Code Mode / 嵌套 tool.call）"]
+            oc_tb{"tool.execute.before ⛔✏️<br/>(改 input / 重定向 tool / 抛 Tool.Error 拒绝)"}
+            oc_tb -- "放行或重定向" --> oc_perm["工具体内 ctx.ask 夹心门禁：<br/>① 基础与托管 tool.use deny 短路<br/>② permission.evaluate ⛔✏️<br/>③ 托管 experimental.tool.auto 强制校验"]
+            oc_perm -- "放行（若调用 Shell）" --> oc_sh["shell.create.before ✏️<br/>(改 command / cwd / env / timeout)"]
+            oc_perm -- "放行（非 Shell）" --> oc_exec["执行工具主体"]
+            oc_sh --> oc_exec
+            oc_perm -- "拒绝（Error）" --> oc_ta
+            oc_exec --> oc_ta["tool.execute.after ✏️<br/>(completed 与 error 路径均触发)"]
+        end
+
+        oc_ctx --> oc_sdk
+        oc_http -- "产生工具调用" --> oc_tb
+        oc_ws -- "产生工具调用" --> oc_tb
+        oc_tb -- "抛 Tool.Error" --> oc_ctx
+        oc_ta --> oc_ctx
+
+        oc_http -- "无待处理输入（正常收敛）" --> oc_idle
+        oc_ws -- "无待处理输入（正常收敛）" --> oc_idle
+        oc_idle -- "调用 ctx.session.synthetic 注入续跑" --> oc_ctx
+    end
+
+    oc_prompt --> oc_mr
+    oc_idle -- "放行" --> oc_done(["进入空闲态"])
+    oc_retry -- "retry: false" --> oc_done
+
+    subgraph oc_side ["辅助模型、分支、推送与只读事件总线"]
+        direction TB
+        oc_s1["辅助模型调用：session.compaction ✏️ (赋值 result 短路) · session.title ✏️ (赋值 result 短路) · session.generate ✏️"]
+        oc_s2["分支与推送：session.fork 👁 · experimental.push.send ⛔✏️ (可设 skip=true)"]
+        oc_s3["异步只读总线：ctx.event.subscribe 👁 (Effect.Stream / PubSub，不可阻断或修改触发源)"]
+        oc_s4["13 域状态变换：agent · command · integration · mcp · model · provider · reference · skill · tool · vcs · websearch · worktree · experimental.artifact"]
+    end
+```
+
 #### 三层正交机制与全量 Hook 语义
 1. **运行时拦截 Hook（`ctx.<domain>.hook`，6 域共 22 个，[plugin/hooks.ts](../../../references/opencode/packages/core/src/plugin/hooks.ts)）**：
    所有运行时 Hook 均按插件激活顺序**串行修改同一个可变事件对象**；含 `model` 字段的 Hook 支持 `{ providerID }` 过滤：
@@ -447,6 +858,55 @@ OpenCode V2（`packages/core` + `packages/plugin`）彻底重构了旧版 V1 “
 ### 4.6 DeepSeek Harness（DSH）
 
 DeepSeek Harness 采用最彻底的**微内核 + IoC 插件架构**：没有把“系统功能”和“用户 Hook”做成两套系统，一切能力都构建在自托管的 Cordis 框架与分层作用域之上。
+
+#### 事件触发时机全景图
+
+```mermaid
+flowchart TD
+    dsh_sc["session/created ⛔<br/>(同步抛错回滚)"] --> dsh_ac["agent/created ⛔<br/>(serial，完成前挂起收件箱)"]
+    dsh_ac --> dsh_in["agent/inbox/inserted 👁<br/>→ agent/inbox/claimed 👁 (或 discarded 👁)<br/>(伴随 agent/status: running 👁)"]
+
+    subgraph dsh_turn ["Agent 回合循环（Turn）"]
+        dsh_spa["system-prompt/assemble ✏️ (waterfall)"] --> dsh_ps{"agent/pre-step ⛔✏️<br/>(waterfall；step/start 之前)"}
+        dsh_ps -- "kind: 'reject'" --> dsh_blk["回合记为 blocked（不消耗步骤）"]
+        dsh_ps -- "kind: 'enter' (可改消息)" --> dsh_req["agent/request ✏️ (已弃用)<br/>→ llm-pi-ai/request-headers ✏️<br/>→ llm/stream ✏️ (waterfall)"]
+        dsh_req --> dsh_as["agent/assistant-stream 👁<br/>(start / chunk / end 瞬态帧)"]
+        dsh_req -- "模型/流式失败" --> dsh_re{"agent/request-error ✏️<br/>(waterfall)"}
+        dsh_re -- "kind: 'retry'<br/>(步内重试，不重跑 pre-step)" --> dsh_req
+        dsh_re -- "未恢复" --> dsh_err["agent/error 👁"]
+        dsh_ts{"agent/turn-stopping ⛔<br/>(serial，监听方通过 agent.steer 续跑)"}
+
+        subgraph dsh_tool ["工具九阶段管道（参数先 deepFreeze 不可改写）"]
+            dsh_tpe{"tools/pre-execute ⛔<br/>(waterfall：allow / deny / cancel / ask)"}
+            dsh_tpe -- "ask" --> dsh_app{"approval/request ⛔<br/>(waterfall；无应答器 Fail-Closed)"}
+            dsh_tpe -- "allow" --> dsh_grd
+            dsh_app -- "allowed-once" --> dsh_grd{"ctx.tools.guard ⛔<br/>(同步单调链：仅能拒绝或弃权，不可绕过)"}
+            dsh_grd -- "放行" --> dsh_tex["tools/execute ✏️ (waterfall 环绕，融合 signal)<br/>(文件工具触发 fs/write|edit|delete-intent ✏️ 与 fs/observed 👁)"]
+            dsh_tpe -- "deny / cancel" --> dsh_tpost
+            dsh_app -- "rejected / cancelled" --> dsh_tpost
+            dsh_grd -- "拒绝" --> dsh_tpost
+            dsh_tex --> dsh_tpost["tools/post-execute ⛔✏️<br/>(waterfall，含拒绝/报错；accept 或 block)"]
+            dsh_tpost --> dsh_tres["tools/result 👁<br/>(深冻结终态观测，错误隔离)"]
+        end
+
+        dsh_as -- "产生工具调用" --> dsh_tpe
+        dsh_tres --> dsh_spa
+        dsh_as -- "无活跃工具且 inbox 为空" --> dsh_ts
+    end
+
+    dsh_in --> dsh_spa
+    dsh_ts -- "收件箱收到 steer" --> dsh_in
+    dsh_ts -- "收件箱仍空 → agent/status: idle 👁" --> dsh_disp["workspace/session-stop → agent/disposed 👁<br/>→ session/disposed 👁 · session/flush"]
+    dsh_blk --> dsh_disp
+    dsh_err --> dsh_disp
+
+    subgraph dsh_side ["压缩、子代理、注册表与宿主服务事件"]
+        direction TB
+        dsh_s1["压缩与子代理：compaction/summary-error ✏️ · subagent/start / subagent/end 👁 · subagent/provider-added / removed 👁"]
+        dsh_s2["持久化与目录变更：session/event 👁 · tools/change 👁 · tools/ptc-dispatch-log ✏️ · system-prompt/change 👁 · llm/adapters|models-updated 👁 · permission-presets/catalog-changed 👁"]
+        dsh_s3["工作区与 Web 宿主：working-directory/access ✏️ · workspace/session-activity ✏️ · workspace/session-archived / unarchiving · webserver/authorize ⛔ · webserver/request / upgrade ✏️ · webserver/entry-url / index-inject 👁 · agent-loop/config-start-failed 👁"]
+    end
+```
 
 #### 四层扩展体系
 1. **Cordis 五模事件总线**（[vendor/cordis/src/events.ts](../../../references/deepseek-harness/vendor/cordis/src/events.ts)）：
