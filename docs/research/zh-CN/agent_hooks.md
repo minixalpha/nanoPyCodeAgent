@@ -163,13 +163,44 @@ Claude Code 是声明式 Hook 协议的事实定义者，在本次核验快照�
 - **三类扩展挂载点**：运行时由 `getHooksConfig`（[hooks.ts](../../../references/claude-code/src/utils/hooks.ts)）按顺序汇总三部分：启动时通过 `captureHooksConfigSnapshot()` 冻结的配置快照（[hooksConfigSnapshot.ts](../../../references/claude-code/src/utils/hooks/hooksConfigSnapshot.ts)）、全局注册表 `STATE.registeredHooks`（插件 `hooks/hooks.json` + SDK `callback` + 内部回调）、以及 `appState.sessionHooks`（Skill 与 Subagent Markdown frontmatter 注入的会话级 Hook，[registerSkillHooks.ts](../../../references/claude-code/src/utils/hooks/registerSkillHooks.ts)、[registerFrontmatterHooks.ts](../../../references/claude-code/src/utils/hooks/registerFrontmatterHooks.ts)）。
 - **去重策略**：按 `pluginRoot/skillRoot` 命名空间 + 类型特定签名（如 `command` 的 `shell + command + if`）去重，后声明者胜出；不同插件共享 `${CLAUDE_PLUGIN_ROOT}/hook.sh` 不会碰撞，而 `user`/`project`/`local` 重复声明的同一命令会折叠为一次执行。
 
-#### 27 个标准事件与特色机制
-完整事件列表定义于 [coreSchemas.ts](../../../references/claude-code/src/entrypoints/sdk/coreSchemas.ts)：
-- **工具与权限（5）**：`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionRequest`、`PermissionDenied`（自动分类器拒绝时触发，返回 `retry: true` 可提示模型重试）。
-- **会话、提示词与停止（7）**：`SessionStart`、`Setup`（`--init` / `--maintenance`）、`SessionEnd`、`UserPromptSubmit`、`Stop`、`StopFailure`（API 错误结束时触发，避免死循环重试）、`Notification`。
-- **多代理与任务协作（5）**：`SubagentStart`、`SubagentStop`（Agent frontmatter 中的 `Stop` 自动转为 `SubagentStop`）、`TeammateIdle`、`TaskCreated`（阻断时直接删除刚建任务并抛错）、`TaskCompleted`。
-- **压缩、MCP 交互与环境变化（10）**：`PreCompact`（源码中将 stdout 拼接为 `newCustomInstructions`，注意实现并未实际按 exit 2 阻断压缩）、`PostCompact`、`Elicitation`、`ElicitationResult`、`ConfigChange`（可阻断非 `policy_settings` 的实时配置变更）、`InstructionsLoaded`、`WorktreeCreate` / `WorktreeRemove`（可替换内置 Git worktree 逻辑）、`CwdChanged`、`FileChanged`（结合 `chokidar` 静态或通过 `watchPaths` 动态监听文件变化）。
-- **其他非 `HOOK_EVENTS` 入口**：`StatusLine`、`FileSuggestion` 以及仅内部使用的 `PostSamplingHook`（[postSamplingHooks.ts](../../../references/claude-code/src/utils/hooks/postSamplingHooks.ts)，供 SessionMemory、MagicDocs、SkillImprovement 使用）。
+#### 27 个标准事件语义（及非 `HOOK_EVENTS` 入口）
+完整事件列表定义于 [coreSchemas.ts](../../../references/claude-code/src/entrypoints/sdk/coreSchemas.ts)，逐事件语义如下：
+
+- **工具与权限（5）**
+  - `PreToolUse`：在权限检查与工具执行前触发，按 `tool_name` 匹配并支持 `if` 权限规则预过滤；可返回 `allow` / `deny` / `ask`（优先级 `deny > ask > allow`，但 `allow` 不绕过 `settings.json` 的 `deny`/`ask` 规则）、改写 `updatedInput`、注入 `additionalContext`，或通过 `continue: false` 终止后续循环。
+  - `PostToolUse`：工具成功执行后触发，按 `tool_name` 匹配并支持 `if` 预过滤；可向模型返回阻断性反馈、`additionalContext`、中止续跑（`continue: false`），或通过 `updatedMCPToolOutput` 替换 MCP 工具输出。
+  - `PostToolUseFailure`：工具调用失败或报错后触发，按 `tool_name` 匹配并支持 `if` 预过滤；接收 `error` 与 `is_interrupt?`，可注入 `additionalContext` 或阻断反馈。
+  - `PermissionRequest`：交互/无头/SDK 准备弹出权限请求时触发，按 `tool_name` 匹配并支持 `if` 预过滤；接收 `permission_suggestions?`，首个返回 `permissionRequestResult` 的 Hook 直接裁定 `allow`（可带 `updatedInput`/`updatedPermissions`）或 `deny`（可带 `message` 与 `interrupt: true` 中断回合）。
+  - `PermissionDenied`：自动模式分类器拒绝工具调用时触发，按 `tool_name` 匹配；接收 `reason`，返回 `hookSpecificOutput.retry: true` 会注入元消息提示模型可重试。
+- **会话、提示词与停止（7）**
+  - `SessionStart`：会话启动、恢复、清空或压缩后触发，按 `source`（`startup|resume|clear|compact`）匹配；忽略阻断错误，收集 `additionalContext`、`initialUserMessage`、`watchPaths`，提供 `CLAUDE_ENV_FILE`（跳过 `http` 后端）。
+  - `Setup`：通过 `--init`、`--init-only`、`--maintenance` 启动初始化或维护流程时触发，按 `trigger`（`init|maintenance`）匹配；收集 `additionalContext` 并提供 `CLAUDE_ENV_FILE`（跳过 `http` 后端）。
+  - `UserPromptSubmit`：用户输入经过基础/斜杠解析后、发往模型前触发，无 Matcher；Exit 2 或 `decision: "block"` 会擦除该提示词并中止本轮请求，Exit 0 stdout 与 `additionalContext` 注入上下文（上限 10,000 字符）。
+  - `Stop`：主线程回合完成且无待执行工具时触发（API 报错时不触发），无 Matcher；接收 `stop_hook_active` 与 `last_assistant_message?`，Exit 2 或阻断错误会以元消息反馈并迫使主循环继续执行。
+  - `StopFailure`：回合因 API 错误结束时触发（替代 `Stop` 以防死循环重试），按 `error`（`rate_limit|authentication_failed|billing_error|invalid_request|server_error|max_output_tokens|unknown`）匹配；fire-and-forget 观测事件。
+  - `SessionEnd`：会话退出、清空或恢复切换前触发，按 `reason`（`clear|resume|logout|prompt_input_exit|other|bypass_permissions_disabled`）匹配；使用更短超时（默认 1,500ms），执行后清空会话级 Hook。
+  - `Notification`：权限提示、空闲提示、认证成功或 MCP Elicitation 通知发出时触发，按 `notification_type` 匹配；纯观测/外部副作用通知。
+- **多代理与任务协作（5）**
+  - `SubagentStart`：派生子代理启动前触发，按 `agent_type` 匹配；可将 `additionalContext` 注入子代理的初始消息列表。
+  - `SubagentStop`：子代理回合结束时触发，按 `agent_type` 匹配；接收 `stop_hook_active`、`agent_id`、`agent_transcript_path`、`agent_type`、`last_assistant_message?`，阻断错误会迫使子代理继续执行（Agent frontmatter 中的 `Stop` 自动映射为此事件）。
+  - `TeammateIdle`：团队协作模式下的 teammate 准备进入空闲时（在 `Stop` 通过后）触发，无 Matcher；接收 `teammate_name`、`team_name`，阻断错误会让 teammate 继续工作。
+  - `TaskCreated`：创建任务后立即触发，无 Matcher；若任一 Hook 返回阻断错误，会删除刚创建的任务并抛错。
+  - `TaskCompleted`：任务被标记为 `completed` 或 teammate 停止检查未完成任务时触发，无 Matcher；阻断错误会拒绝标记完成或迫使继续执行。
+- **压缩、MCP 交互与环境变化（10）**
+  - `PreCompact`：手动或自动上下文压缩前触发，按 `trigger`（`manual|auto`）匹配；成功输出的 stdout 会拼接为 `newCustomInstructions`（注：核验源码的 `executePreCompactHooks` 未检查 `hasBlockingResult`，实际不阻断压缩）。
+  - `PostCompact`：上下文压缩完成后触发，按 `trigger`（`manual|auto`）匹配；接收 `compact_summary`，仅用于观测与展示。
+  - `Elicitation`：MCP 服务器请求用户输入时触发，按 `mcp_server_name` 匹配；可自动回复 `accept` / `decline` / `cancel` 及 `content`，阻断则转为 `decline`。
+  - `ElicitationResult`：用户完成 MCP Elicitation 回复后触发，按 `mcp_server_name` 匹配；可改写 `action`/`content`，阻断则转为 `decline`。
+  - `ConfigChange`：检测到设置文件或技能变更时触发，按 `source`（`user_settings|project_settings|local_settings|policy_settings|skills`）匹配；Exit 2 或 `decision: "block"` 阻止应用变更，但 `policy_settings` 强制不可阻断。
+  - `InstructionsLoaded`：加载 `CLAUDE.md` 或 `.claude/rules/*.md` 时触发，按 `load_reason`（`session_start|nested_traversal|path_glob_match|include|compact`）匹配；fire-and-forget 观测事件，附带 `memory_type`、`globs?` 等元信息。
+  - `WorktreeCreate`：需要创建隔离工作树时触发，无 Matcher；替代内置 Git worktree 创建，首个成功非空 stdout（或 `hookSpecificOutput.worktreePath`）作为工作树目录路径返回。
+  - `WorktreeRemove`：清理隔离工作树时触发，无 Matcher；接收 `worktree_path`，替代或自定义工作树清理逻辑。
+  - `CwdChanged`：Shell 工作目录变更时触发，无 Matcher；清空旧目录环境文件、提供 `CLAUDE_ENV_FILE`、失效会话环境缓存、更新 `FileChanged` 的动态 `watchPaths` 并呈现 `systemMessage`。
+  - `FileChanged`：由 `chokidar` 监听到匹配文件 `change|add|unlink` 时触发，按 `basename(file_path)` 匹配（Matcher 同时声明静态监听文件名）；提供 `CLAUDE_ENV_FILE`、刷新环境缓存并可动态替换 `watchPaths`。
+- **非 `HOOK_EVENTS` 关联入口（3）**
+  - `StatusLine`：顶级配置 `settings.statusLine` 的命令 Hook（默认 5s 超时），用于生成底部状态栏文本。
+  - `FileSuggestion`：顶级配置 `settings.fileSuggestion` 的命令 Hook（默认 5s 超时），用于自定义文件补全候选。
+  - `PostSamplingHook`：仅内部使用的模型采样后 fire-and-forget 回调（[postSamplingHooks.ts](../../../references/claude-code/src/utils/hooks/postSamplingHooks.ts)），不暴露到 `settings.json`，供 SessionMemory、MagicDocs 与 SkillImprovement 使用。
 
 #### 六种执行后端与特色协议
 定义于 [schemas/hooks.ts](../../../references/claude-code/src/schemas/hooks.ts) 与 [types/hooks.ts](../../../references/claude-code/src/types/hooks.ts)：
@@ -196,11 +227,30 @@ Codex 的 Hook 引擎独立封装在 `codex-rs/hooks` crate 中，设计重点�
 - **Feature 开关**：`Feature::CodexHooks`（配置键 `hooks`，旧别名 `codex_hooks`），已为 `Stage::Stable` 且默认开启（[features/src/lib.rs](../../../references/codex/codex-rs/features/src/lib.rs)）。关闭时仍保留内部白名单 `builtin` 插件 Hook。
 - **分层发现与去重策略**：按 `Managed Requirements` → 启用的 `ConfigLayerStack`（`PackagedDefaults` → `Mdm` → `System` → `EnterpriseManaged` → `User` → `Project` → `SessionFlags` → `LegacyManaged`）→ 启用插件 → 运行时动态覆盖（远端 `Environment` Hook 与 `ExecutorScoped` 清理 Hook）顺序追加，**普通 Hook 不做去重**（全部执行，[discovery.rs](../../../references/codex/codex-rs/hooks/src/engine/discovery.rs)、[dispatcher.rs](../../../references/codex/codex-rs/hooks/src/engine/dispatcher.rs)）。每层可写 `hooks.json` 或 `config.toml` 的 `[hooks]`（同时非空时两者都加载并发出警告）；链接 Git Worktree 会把项目 Hook 目录重定向回**主工作树根的 `.codex/`**（[config/src/loader/mod.rs](../../../references/codex/codex-rs/config/src/loader/mod.rs)）。
 
-#### 14 个标准事件与执行模型
-定义于 [codex-rs/hooks/src/lib.rs](../../../references/codex/codex-rs/hooks/src/lib.rs)：
-- **9 个支持 Matcher 的事件**：`PreToolUse`、`PermissionRequest`、`PostToolUse`（仅工具成功时触发）、`PreCompact`、`PostCompact`、`SessionStart`、`SessionEnd`、`SubagentStart`、`SubagentStop`。工具匹配内置别名映射：`exec_command` → `Bash`，`apply_patch` 附加 Claude 兼容别名 `Write`/`Edit`，`spawn_agent` 附加 `Agent`，MCP 工具规范为 `mcp__<server>__<tool>`（[hook_names.rs](../../../references/codex/codex-rs/core/src/tools/hook_names.rs)）。
-- **5 个忽略 Matcher 的事件**：`UserPromptSubmit`、`PreModelRequest`、`PostModelRequest`（覆盖 `sampling` 与前后台压缩请求，同步 MCP Hook 可通过 `structuredContent.extra_codex_rollout_budget_units` 上报额外预算消耗）、`Stop`、`Interrupt`。
-- **传统兼容**：保留顶级 `notify = [...]`（`AfterAgent`），在 `Stop` 之后异步 fire-and-forget 触发（[legacy_notify.rs](../../../references/codex/codex-rs/hooks/src/legacy_notify.rs)）。
+#### 14 个标准事件语义（及传统 `AfterAgent`/`notify`）
+定义于 [codex-rs/hooks/src/lib.rs](../../../references/codex/codex-rs/hooks/src/lib.rs)，其中 9 个事件支持 Matcher（工具匹配内置别名映射：`exec_command` → `Bash`，`apply_patch` 附加 `Write`/`Edit`，`spawn_agent` 附加 `Agent`，MCP 工具为 `mcp__<server>__<tool>`，[hook_names.rs](../../../references/codex/codex-rs/core/src/tools/hook_names.rs)），其余 5 个忽略 Matcher：
+
+- **会话与子代理启动/结束（4）**
+  - `SessionStart`（支持 Matcher，匹配 `source`：`startup|resume|clear|compact|fork`）：根会话回合开始及回合内自动压缩后触发；可将 `additionalContext`、纯文本 stdout 或同步 MCP 加密块 `EncryptedContent` 写入 `developer` 上下文消息，返回 `continue: false` 会中止当前回合。
+  - `SubagentStart`（支持 Matcher，匹配 `agent_type`）：`ThreadSpawn` 子代理或托管 worker 启动/分叉时触发（内部系统子代理跳过）；可将 `additionalContext` 或纯文本 stdout 注入子代理会话，忽略 `continue: false`。
+  - `SessionEnd`（支持 Matcher，匹配 `reason`，当前固定 `"other"`）：仅根会话在 MCP/exec 关闭后的清理阶段触发（先刷盘 rollout），不支持 `mcp_tool` 后端，超时默认 1s 上限 3s；纯清理观测，忽略 stdout。
+  - `Interrupt`（忽略 Matcher）：仅根会话回合被 `TurnAbortReason::Interrupted` 中断时触发（先刷盘 rollout），超时默认 1s 上限 3s；观测用途，JSON 仅允许返回 `systemMessage`。
+- **用户输入与模型请求（3）**
+  - `UserPromptSubmit`（忽略 Matcher）：每条用户初始输入或中途 steering 输入落盘前触发；`decision: "block"`、Exit 2 + stderr 或 `continue: false` 会阻止记录与发送该提示词，纯文本 stdout 或 `additionalContext` 作为 `developer` 上下文附加。
+  - `PreModelRequest`（忽略 Matcher）：每次发起模型请求尝试前触发（覆盖 `sampling`、`foreground_compaction`、`background_compaction`）；纯观测，不可阻断（配置 `onFailure: "block"` 会在发现期被拒）。
+  - `PostModelRequest`（忽略 Matcher）：每次模型请求完成、失败或取消后触发，接收 `status`、`error`、`token_usage`、`response_id`；不可阻断，但同步 MCP Hook 可通过 `structuredContent.extra_codex_rollout_budget_units` 累加预算消耗。
+- **工具与审批（3）**
+  - `PreToolUse`（支持 Matcher，匹配规范 `tool_name` 及别名）：每次函数/MCP/exec/patch 工具执行前触发（也支持仅同步控制型 Hook 的 `review_only` 审计模式）；`permissionDecision: "deny"`、旧 `decision: "block"` 或 Exit 2 + stderr 阻断调用，`permissionDecision: "allow"` + `updatedInput` 改写参数（不可改 `environment_id`/`server`；单独 `allow`/`ask` 不支持并报错），另支持 `additionalContext`，禁止 `continue: false`。
+  - `PermissionRequest`（支持 Matcher，匹配规范 `tool_name` 及别名）：在 Guardian 自动审查或人工审批弹窗**之前**触发；`decision.behavior: "allow"` 直接放行（除非 `needs_verdict` 为真或来源为 `Environment` Hook），`behavior: "deny"` 或 Exit 2 + stderr 立即拒绝（任一 `Deny` 胜出）。
+  - `PostToolUse`（支持 Matcher，匹配规范 `tool_name` 及别名）：**仅在工具成功执行后**触发；`decision: "block"` 或 Exit 2 + stderr 拒绝并替换发给模型的工具结果，`continue: false` 以反馈对象替换模型可见输出，支持 `additionalContext`（不支持 `updatedMCPToolOutput`）。
+- **压缩与回合停止（4 + 1 传统）**
+  - `PreCompact`（支持 Matcher，匹配 `trigger`：`manual|auto`）：上下文压缩执行前触发；返回 `continue: false` 会中止压缩与回合。
+  - `PostCompact`（支持 Matcher，匹配 `trigger`：`manual|auto`）：上下文压缩成功后触发；返回 `continue: false` 会中止回合。
+  - `Stop`（忽略 Matcher）：根会话模型完成回合且无工具后续调用时触发（记忆整合线程仅跑策略/执行器 Hook）；`decision: "block"` + `reason` 或 Exit 2 + stderr 注入续跑提示并置 `stop_hook_active = true` 继续循环，`continue: false` 强制立即停止并压制传统 `notify`。
+  - `SubagentStop`（支持 Matcher，匹配 `agent_type`）：`ThreadSpawn` 子代理或托管 worker 完成回合时触发，附带 `agent_id`、`agent_type`、`agent_transcript_path`；支持与 `Stop` 相同的续跑阻断与强制停止语义。
+  - `AfterAgent`（传统 `notify = [...]` 配置，无 Matcher）：在 `Stop` 之后异步 fire-and-forget 启动（若 `Stop` 返回 `should_stop: true` 则跳过），以命令行末尾 JSON 参数传递回合完成通知（[legacy_notify.rs](../../../references/codex/codex-rs/hooks/src/legacy_notify.rs)）。
+
+#### 执行后端与并发解析模型
 - **两类受支持后端**：
   - `command`：支持跨平台 `commandWindows` 覆盖、Unix 新会话进程组清理、Windows `JobObject` + PowerShell 退出码保留包装（防止 exit `2` 被吞为 `1`）、默认 600s 超时（`SessionEnd`/`Interrupt` 默认 1s 上限 3s）。
   - `mcp_tool`（除 `SessionEnd` 外全事件可用，[mcp_runner.rs](../../../references/codex/codex-rs/hooks/src/engine/mcp_runner.rs)）：支持 `${field.nested}` 参数模板替换（纯占位符保持原 JSON 类型），文本输出复用命令解析器；在同步 `SessionStart` 中还支持加密内容块 `EncryptedContent`（上限 40,000 字节）。
@@ -224,18 +274,34 @@ Grok Build 在 `xai-grok-hooks` 中构建了高度贴近 Claude Code 与 Cursor 
 - **去重键**：`(canonical_event, command_raw, url_raw, configured_matcher)`，冲突时高权威等级胜出，同级先声明者胜出。
 - **双向别名兼容**：事件键同时支持 `snake_case`、`PascalCase`、`camelCase` 以及 Cursor 事件名（如 `beforeSubmitPrompt`、`beforeShellExecution`、`afterFileEdit`）；工具 Matcher 通过 [claude_alias.rs](../../../references/grok-build/crates/codegen/xai-grok-tools/src/types/claude_alias.rs) 自动做 Claude ⇄ Grok 工具名双向扩展（如 `Bash` ⇄ `run_terminal_command`，`Edit`/`Write` ⇄ `search_replace`/`hashline_edit`）。
 
-#### 15 个规范事件与执行后端
-定义于 [xai-grok-hooks/src/event.rs](../../../references/grok-build/crates/codegen/xai-grok-hooks/src/event.rs)：
-- **事件全集**：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionDenied`、`Stop`、`StopFailure`、`StopCancelled`、`Notification`、`SubagentStart`、`SubagentStop`（折叠旧别名 `SubagentEnd`）、`PreCompact`、`PostCompact`、`SessionEnd`。
-- **互斥回合终结与续跑上限**：同一回合内 `Stop`、`StopFailure`、`StopCancelled` 互斥最多触发一次；`Stop`/`SubagentStop` 续跑硬上限 `MAX_STOP_HOOK_CONTINUATIONS_PER_TURN = 8`（[stop_gate.rs](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/stop_gate.rs)）；`StopFailure`/`StopCancelled` 走异步 FIFO `TurnEndQueue` 防止卡死用户中断。
+#### 15 个规范事件语义
+定义于 [xai-grok-hooks/src/event.rs](../../../references/grok-build/crates/codegen/xai-grok-hooks/src/event.rs)，除 `UserPromptSubmit` 与 `Stop` 忽略 Matcher 外，其余 13 个事件均支持 Matcher：
+
+- **会话与输入（3）**
+  - `SessionStart`（匹配 `source`，如 `startup` / `resume`）：主会话启动时在独立 `spawn_local` 后台任务中触发（不阻塞 `session/new`，子代理不触发）；`Observe` 门型，仅用于审计/初始化副作用（可展示 `systemMessage`）。
+  - `UserPromptSubmit`（忽略 Matcher；兼容别名 `beforeSubmitPrompt`）：用户提示词提交时触发（`ModelAuthoredUntrusted` 跳过）；**仅对人类主会话输入生效阻断**（`decision: "block"` 或 Exit 2 拒绝且不入历史、暂停排队输入），合成唤醒回合与子代理仅观测，不消费 `additionalContext`。
+  - `SessionEnd`（匹配 `reason`，如 `shutdown` / `channel_closed`）：会话销毁前在合入未完成的 `SessionStart` 后触发，默认预算 1.5s（上限 60s）；`Observe` 门型，纯清理与日志。
+- **工具执行与权限（4）**
+  - `PreToolUse`（匹配解析后的目标 `tool_name`；兼容别名 `beforeShellExecution`/`beforeMCPExecution`/`beforeReadFile`）：在 Plan 模式编辑门禁与 `PermissionManager` 之前触发（若 MCP 参数强转改动输入会重跑）；`Tool` 门型，支持 `allow` / `deny`（首拒短路）/ `ask`（强制进入人工确认并跳过自动放行）/ `defer`、`updatedInput`（校验失败 Fail-Closed，禁止偷换目标工具名）以及 `additionalContext`（工具执行后以转义 `<system-reminder>` 递送）。
+  - `PermissionDenied`（匹配 `tool_name`）：权限管理器返回 `PolicyDeny` 或用户 `Reject` 时触发（取消 `Cancelled` 不触发）；`Observe` 门型，用于审计或告警。
+  - `PostToolUse`（匹配 `tool_name`；兼容别名 `afterShellExecution`/`afterMCPExecution`/`afterFileEdit` 等）：工具返回 `Ok` 且非 MCP 错误时触发（含非零退出码的内置 Shell）；`PostTool` 门型，支持 `decision: "block"` / Exit 2 反馈、`additionalContext`，以及 `updatedToolOutput` / `updatedMCPToolOutput`（**仅替换送给模型的文本视图**，终端回滚区、会话记录与遥测保留真实输出，[post_tool_use_delivery.rs](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/post_tool_use_delivery.rs)）。
+  - `PostToolUseFailure`（匹配 `tool_name`）：工具返回 MCP 错误或硬分发错误 `Err` 时触发；上下文专用，仅递送 `additionalContext`，忽略阻断与输出替换。
+- **回合结束、子代理、通知与压缩（8）**
+  - `Stop`（忽略 Matcher）：主会话正常完成回合时触发（与 `StopFailure`/`StopCancelled` 互斥）；`Stop` 门型，支持 `decision: "block"` / Exit 2 / `additionalContext` 触发续跑（单回合硬上限 `MAX_STOP_HOOK_CONTINUATIONS_PER_TURN = 8`，[stop_gate.rs](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/stop_gate.rs)），`continue: false` 强制立即停止；会话关闭时也会以 `reason: "shutdown"|"channel_closed"` 仅观测方式补发一次（5s 预算）。
+  - `StopFailure`（匹配 `error`：`rate_limit|authentication_failed|invalid_request|server_error|max_output_tokens|unknown`）：回合因 API 错误结束时通过异步 FIFO `TurnEndQueue` 触发；`Observe` 门型。
+  - `StopCancelled`（匹配 `reason`：`user_interrupt|permission_rejected|permission_cancelled|max_turns|no_progress|unknown`）：回合被中断、拒权或触达上限结束时通过 `TurnEndQueue` 异步触发（覆盖发送、销毁与子代理继承中断被抑制）；`Observe` 门型。
+  - `Notification`（匹配 `notification_type`：`permission_prompt|agent_error|idle_prompt`）：出现权限等待、重试耗尽报错或回合后空闲约 1 分钟时触发（排除 Hook 自身产生的更新以防递归）；`Observe` 门型。
+  - `SubagentStart`（匹配 `subagent_type`）：子代理启动更新到达时触发；`Observe` 门型。
+  - `SubagentStop`（匹配 `subagent_type`；折叠旧别名 `SubagentEnd`）：子代理回合完成时触发（Agent frontmatter 中的 `Stop` 自动映射为此事件）；`Stop` 门型，支持续跑阻断（同样受 8 次上限约束）或 `continue: false` 强制停止。
+  - `PreCompact`（匹配 `source`：`manual|auto`）：对话压缩前触发；`Observe` 门型。
+  - `PostCompact`（匹配 `source`：`manual|auto`）：对话压缩后触发；`Observe` 门型。
+
+#### 执行后端与配套机制
 - **两大用户后端 + 两类配套机制**：
   1. `command`（[runner/command.rs](../../../references/grok-build/crates/codegen/xai-grok-hooks/src/runner/command.rs)）：含 Shell 元字符时先做未解析环境变量预检再交由 Shell 执行，否则按相对 `source_dir` 直接 `exec`；独立进程组退出/超时强杀整棵进程树。
   2. `http`（[runner/http.rs](../../../references/grok-build/crates/codegen/xai-grok-hooks/src/runner/http.rs)）：仅限 HTTPS、禁止重定向、SSRF 私网拦截，请求体采用 camelCase + Claude snake_case 双字段兼容信封（`hookEventName: "pre_tool_use"` 与 `hook_event_name: "PreToolUse"` 并存）。
   3. **ACP 客户端 Hook**（[acp_session/hooks.rs](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session/hooks.rs)）：嵌入方通过 `session/new` `_meta["x.ai/hooks"]` 注册，Gate 事件并行反向 RPC `x.ai/hooks/run`，Observe 事件发 `x.ai/hooks/event` 通知。
   4. **Pager 通知 Hook**：`[[ui.notifications.hooks]]` 独立通道（[notifications/hooks.rs](../../../references/grok-build/crates/codegen/xai-grok-pager/src/notifications/hooks.rs)）。
-- **精细化语义**：
-  - `PreToolUse` 支持 `allow`/`deny`/`ask`/`defer`、`updatedInput`（校验失败 Fail-Closed，且若 MCP 参数强转改动了输入会重跑 `PreToolUse`）以及 `additionalContext`（工具执行后以 `<system-reminder>` 递送并转义防注入）。
-  - `PostToolUse` 支持 `updatedToolOutput` / `updatedMCPToolOutput`，**只替换送给模型的文本视图**，终端回滚区、会话记录与遥测保留真实输出（[post_tool_use_delivery.rs](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/post_tool_use_delivery.rs)）。
 
 #### 纵深安全与防篡改
 - **文件夹信任与插件隔离**：项目 Hook 依赖 `~/.grok/trusted_folders.toml`；插件 Agent frontmatter 中的内联 `hooks:` 被无条件忽略；`/hooks-add` 强制校验路径规范化后位于 `$GROK_HOME/` 内（防 CWE-427）。
@@ -253,14 +319,58 @@ Pi 将早期的独立 `hooks/` 与 `tools/` 合并为统一的 **Extensions** �
 - **事务性加载与全能力面**：工厂执行期间 `ExtensionAPI` 处于 `loading` 状态，注册动作暂存并在工厂成功返回后原子 `commit()`，抛错则 `discard()` 回滚。同一个扩展不仅可以通过 `pi.on(...)` 挂载事件 Hook，还能同时注册 LLM 工具、斜杠命令、快捷键、CLI 参数、自定义渲染器、Model Provider、虚拟模型、MCP 服务器以及跨扩展事件总线 `pi.events`（[types.ts](../../../references/pi/packages/coding-agent/src/core/extensions/types.ts)）。
 - **发现与优先级**：CLI `-e` → `settings.json` `packages` → `settings.json` `extensions` → 自动扫描 `<cwd>/.pi/extensions/`（需信任）与 `~/.pi/agent/extensions/` → 4 个内置扩展（`builtin:llama.cpp`、`codemode`、`tool-search`、`mcp`，后三者 `replaceable: true` 可被同名用户扩展静默替代）→ SDK 内联工厂（[package-manager.ts](../../../references/pi/packages/coding-agent/src/core/package-manager.ts)、[resource-loader.ts](../../../references/pi/packages/coding-agent/src/core/resource-loader.ts)）。
 
-#### 41 个事件与六种组合语义
-`ExtensionRunner`（[runner.ts](../../../references/pi/packages/coding-agent/src/core/extensions/runner.ts)）按加载序与注册序**串行 `await`** 所有匹配处理器，并针对不同事件定义了六种清晰的组合契约：
-1. **纯通知（忽略返回值）**：`session_start`、`session_shutdown`、`session_compact`、`agent_start`、`agent_end`、`agent_settled`、`turn_start`、`message_start`/`update`、`tool_execution_start`/`update`/`end`、`after_provider_response`、`provider_stream_event`、`model_select`、`thinking_level_select`、`ui_prompt_start`/`end` 等。
-2. **原地修改**：`before_provider_headers`（改 `event.headers`）、`before_agent_start`（改 `event.systemPromptOptions`）、`tool_call`（原地改 `event.input`）、`context`。
-3. **链式管道变换**：`input`（`action: "transform"` 串联，`"handled"` 短路）、`context`（剔除 system 消息深拷贝链式变换并自动恢复 system）与 `context_with_system`（全量含 system 变换）、`before_provider_request`（改写原始 HTTP JSON 载荷）、`message_end`（保持 `role` 不变替换消息）、`tool_result`（字段级链式合并）。
-4. **门禁 / 短路**：`project_trust`（首个 `"yes"`/`"no"` 胜出）、`session_before_switch`/`fork`/`compact`/`tree`（首个 `{ cancel: true }` 短路，否则最后返回自定义结果的胜出）、`tool_call`（首个 `{ block: true }` 短路，另支持 `terminate: true` 终止批处理）、`user_bash`（首个返回 `{ operations }` 或 `{ result }` 胜出）。
-5. **可行动边界（Actionable Boundary）**：`turn_end` 与 `agent_before_settle` 串联编辑草稿条目与 `continue` 标志，并在每步后重算预览上下文，最终校验不合法则整组丢弃。
-6. **累积 / 末尾覆盖**：`before_agent_start` 累积所有注入消息、`systemPrompt` 末者覆盖；`resources_discover` 合并所有动态技能/提示词/主题路径；`cache_warming_decision` 末者覆盖。
+#### 41 个事件语义与六种组合模式
+`ExtensionRunner`（[runner.ts](../../../references/pi/packages/coding-agent/src/core/extensions/runner.ts)）按加载序与注册序**串行 `await`** 所有处理器，共支持 41 个 `ExtensionEvent`（[types.ts](../../../references/pi/packages/coding-agent/src/core/extensions/types.ts)），逐事件语义如下：
+
+- **启动与资源事件（3）**
+  - `project_trust`：两阶段启动决策工作区是否受信任时触发（仅接收精简 `ProjectTrustContext`）；首个返回 `trusted: "yes" | "no"` 的处理器胜出（可选 `remember: true` 持久化），`"undecided"` 继续下传。
+  - `resources_discover`：紧随 `session_start` 在启动或 `/reload` 时触发；累加所有处理器返回的 `skillPaths`、`promptPaths`、`themePaths`。
+  - `mcp_servers_change`：运行期动态注册或反注册 MCP 服务器后触发；纯通知事件。
+- **会话生命周期事件（10）**
+  - `session_start`：会话启动、重载、新建、恢复或分叉时触发（带 `reason` 与 `previousSessionFile?`）；纯通知事件。
+  - `session_info_changed`：会话名称变更时触发；纯通知事件。
+  - `session_before_switch`：切换到新会话或恢复旧会话前触发；首个返回 `{ cancel: true }` 短路取消切换。
+  - `session_before_fork`：从某条历史节点分叉前触发；首个返回 `{ cancel: true }` 短路取消，也支持返回 `skipConversationRestore: true`。
+  - `session_before_compact`：手动、达阈值或溢出触发压缩前触发；首个 `{ cancel: true }` 短路取消，否则可返回自定义 `compaction: CompactionResult` 替代内置压缩（末者胜出）。
+  - `session_compact`：压缩完成后触发（标记 `fromExtension`）；纯通知事件。
+  - `session_compact_failed`：压缩失败或中止时触发；纯通知事件。
+  - `session_shutdown`：退出、重载、切换或分叉销毁当前会话时触发；纯通知事件，用于清理资源。
+  - `session_before_tree`：会话树导航/分支切换前触发；首个 `{ cancel: true }` 短路取消，否则可返回自定义分支摘要 `summary`、`customInstructions` 或 `label`（末者胜出）。
+  - `session_tree`：会话树切换完成后触发（带新旧叶节点 ID）；纯通知事件。
+- **用户输入与用户 Shell 事件（2）**
+  - `input`：交互终端、RPC 或扩展提交输入时触发（附带 `source` 与 `streamingBehavior`）；返回 `{ action: "transform", text, images? }` 链式改写输入，返回 `{ action: "handled" }` 短路吞掉输入，`"continue"` 透传。
+  - `user_bash`：用户直接通过 `!` 执行 Shell 命令时触发；首个返回有效 `{ operations }`（自定义执行后端如 SSH/VM）或 `{ result }` 胜出，**抛错或返回非法结构 Fail-Closed**，阻止回退到本地 Shell。
+- **Agent、回合与边界事件（7）**
+  - `before_agent_start`：每次用户消息或自定义消息启动 Agent 轮次前触发；可累积注入 `message`、原地修改 `systemPromptOptions`，或返回 `systemPrompt` 覆盖系统提示词（末者胜出）。
+  - `agent_start`：Agent 轮次开始时触发；纯通知事件。
+  - `turn_start`：单次模型思考+工具回合开始时触发；纯通知事件。
+  - `turn_end`：单回合结束时触发（可行动边界事件）；链式编辑草稿会话条目 `entries` 与续跑标记 `continue`，每步重算上下文预览，最终校验非法则整组丢弃。
+  - `agent_end`：Agent 轮次结束时触发（附带本轮 `messages`）；纯通知事件。
+  - `agent_before_settle`：Agent 即将进入最终空闲前触发（被中断时跳过）；与 `turn_end` 相同的可行动边界语义，可追加条目并设 `continue: true` 续跑。
+  - `agent_settled`：Agent 真正进入最终空闲态时触发（带 `aborted` 标志）；纯通知事件，常用于安全触发 `/reload` 或外部通知。
+- **上下文、Provider 与缓存预热事件（7）**
+  - `context`：发送给模型前触发，传入**不含 `role === "system"` 的深拷贝消息数组**；支持链式返回或原地修改 `messages`，每步后由 Pi 自动还原系统消息。
+  - `context_with_system`：紧随 `context` 之后触发，传入含 system 消息的完整对话；链式变换后原样送出（若误删首条 system 消息会发错误诊断）。
+  - `before_provider_headers`：发送 Provider HTTP 请求前触发；原地修改 `event.headers`（设为 `null` 删除指定头）。
+  - `before_provider_request`：发送 Provider HTTP 请求前触发；链式替换原始请求 JSON 载荷 `payload`。
+  - `after_provider_response`：收到 Provider HTTP 响应状态码与响应头后触发；纯通知事件。
+  - `provider_stream_event`：收到 Provider 原始流式事件帧（归一化前）时触发；纯通知事件，便于底层调试。
+  - `cache_warming_decision`：决定是否执行提示词缓存预热时触发（附带成本与续跑概率估算）；返回 `{ action }` 覆盖默认决策（末者胜出）。
+- **消息流式事件（3）**
+  - `message_start`：一条新消息开始生成/记录时触发；纯通知事件。
+  - `message_update`：助手消息流式增量更新时触发；纯通知事件。
+  - `message_end`：单条消息结束时触发；链式返回 `{ message }` 原地替换消息内容，但**强制保留原 `role`**（改动 `role` 会被拒绝并报错）。
+- **工具生命周期与拦截事件（5）**
+  - `tool_execution_start`：工具调用进入执行序列最先触发（嵌套调用携带 `parentToolCallId`）；纯通知事件。
+  - `tool_call`：工具主体运行前触发（按内置工具名区分类型联合）；可原地修改 `event.input`，返回 `{ block: true, reason }` 立即短路阻断，或返回 `terminate: true` 指示批处理结束后终止 Agent；**不捕获异常（Fail-Closed）**。
+  - `tool_execution_update`：工具流式产生 `partialResult` 时触发；纯通知事件。
+  - `tool_result`：工具主体返回后触发；字段级链式合并 `content`、`details`、`structuredContent`、`isError`、`usage`（仅替换 `content` 时会清除旧 `structuredContent`）。
+  - `tool_execution_end`：工具完整结束时触发（附带 `result`、`isError`、`durationMs`）；纯通知事件。
+- **模型、思考级别与 UI 提示事件（4）**
+  - `model_select`：切换或恢复当前模型时触发（带 `source`: `set|cycle|restore`）；纯通知事件。
+  - `thinking_level_select`：切换思考力度档位时触发；纯通知事件。
+  - `ui_prompt_start`：扩展或核心打开交互式 `select`/`confirm`/`input`/`editor`/`custom` 对话框前异步微任务通知；纯通知事件。
+  - `ui_prompt_end`：交互式对话框关闭后异步微任务通知；纯通知事件。
 
 #### 安全、错误处理与生命周期隔离
 - **无内置沙箱的透明立场**：[docs/security.md](../../../references/pi/packages/coding-agent/docs/security.md) 明确声明扩展与宿主同权限运行，真正隔离需依靠外部容器/VM。
@@ -274,19 +384,54 @@ Pi 将早期的独立 `hooks/` 与 `tools/` 合并为统一的 **Extensions** �
 
 OpenCode V2（`packages/core` + `packages/plugin`）彻底重构了旧版 V1 “返回静态 `Hooks` 对象 + `Plugin.trigger(name, input, output)`” 的设计，演化为**三层正交的响应式插件架构**（双 API：面向普通开发者的 Promise API `@opencode/plugin` 与原生 Effect API `@opencode/plugin/effect`）。
 
-#### 三层正交机制
+#### 三层正交机制与全量 Hook 语义
 1. **运行时拦截 Hook（`ctx.<domain>.hook`，6 域共 22 个，[plugin/hooks.ts](../../../references/opencode/packages/core/src/plugin/hooks.ts)）**：
-   - `session`（15 个）：`fork`、`prompt`、`context`（可改 `system`/`messages`/`options`/`tools` 甚至重命名或隐藏工具）、`compaction`（设 `event.result` 短路模型调用）、`generate`、`title`（设 `event.result` 短路）、`experimental.model.resolve`（同 Provider 内改选模型）、`model.request`（改 `baseURL`/`headers`）、`http.request`（设 `event.response` 短路网络）、`http.response`、`experimental.ws.handshake`/`send`/`receive`、`retry`（改写重试策略与延迟）、`experimental.idle`（空闲前钩子，调用 `ctx.session.synthetic(...)` 可继续执行）。带 `model` 字段的 Hook 支持 `{ providerID }` 过滤。
-   - `tool`（2 个）：`execute.before`（可改 `event.input`、重定向 `event.tool`，是**唯一拥有类型化错误通道 `Tool.Error` 的 Hook**，抛错即可拒绝执行而不崩溃会话）、`execute.after`（同时覆盖成功 `result` 与失败 `error`）。
-   - `aisdk`（2 个）：`sdk`、`language`（按需动态加载或替换 AI SDK Provider / `LanguageModelV3`）。
-   - `permission`（1 个）：`evaluate`（修改 `event.effect` 与 `message`）。
-   - `shell`（1 个）：`create.before`（修改 `command`/`cwd`/`timeout`/`shell`/`env`）。
-   - `experimental.push`（1 个）：`send`（修改或设 `skip = true` 丢弃推送通知）。
+   所有运行时 Hook 均按插件激活顺序**串行修改同一个可变事件对象**；含 `model` 字段的 Hook 支持 `{ providerID }` 过滤：
+   - **`session` 域（15 个）**
+     - `session.fork`：会话分叉并发布 `SessionEvent.Forked` 后立即触发（异常捕获记警告）；常用于向新分支注入提示消息（如 `ForkNoticePlugin`）。
+     - `session.prompt`：在 `SessionPrompt.prepare` 附件/技能物化并入队 `SessionInbox` 之前触发；可原地改写 `prompt`（`text`/`files`/`agents`/`skills`）、`metadata` 与 `delivery`（如 `"steer"`）。
+     - `session.context`：主循环发往模型 Provider 前触发；可修改 `system`、`messages`、`options` 与 `tools`（支持删工具、改 Schema/描述、把工具定义移到新键名以重命名，新增未知工具会被丢弃）。
+     - `session.compaction`：发起压缩模型请求前触发；继承 `session.context` 可变字段，若直接赋值 `event.result` 则短路跳过压缩 LLM 调用。
+     - `session.generate`：`session.generate` 发往模型前触发；与 `session.context` 相同可修改上下文与选项。
+     - `session.title`：生成会话标题前触发；若赋值 `event.result` 则短路跳过标题模型调用（如 Copilot 插件切至免费轻量模型）。
+     - `session.experimental.model.resolve`：为 `primary|compaction|title|generate` 解析目标模型时触发；可在**同一 `providerID` 内**动态改写 `event.model`（跨 Provider 不被允许）。
+     - `session.model.request`：构造完 `ai.request(...)` 后、传输层执行前触发；可改写 `baseURL` 与 `headers`。
+     - `session.http.request`：出站 `fetch` 前触发（亦通过 `AsyncLocalStorage` 桥接 AI SDK 自定义 `fetch`）；可替换 `event.request`，或直接赋值 `event.response` 短路真实网络请求。
+     - `session.http.response`：收到 HTTP 响应（或被 `http.request` 短路）后触发；可替换或包装 `event.response`。
+     - `session.experimental.ws.handshake`：建立或复用 WebSocket 模型会话连接前触发；修改 `url` 或 `headers` 会重建连接。
+     - `session.experimental.ws.send`：发送出站 WebSocket 帧前触发；可改写 `event.frame`。
+     - `session.experimental.ws.receive`：收到入站 WebSocket 帧、交给驱动前触发；可改写 `event.frame`。
+     - `session.retry`：模型步骤失败决定是否重试时触发（附带 `error` 与 `attempt`）；可改写 `decision`（`{ retry: false }` 或 `{ retry: true, delay }`）。
+     - `session.experimental.idle`：回合间隙无待处理输入、准备转入空闲前触发（中断/失败/纯控制动作跳过，附带后台任务列表 `background`）；若 Hook 通过 `ctx.session.synthetic(...)` 注入新输入则继续执行而不空闲。
+   - **`tool` 域（2 个）**
+     - `tool.execute.before`：直接调用、Code Mode 或嵌套 `tool.call` 执行前触发；可改写 `event.input`、重定向 `event.tool` 到其他可用工具，且是**唯一拥有类型化错误通道 `Tool.Error` 的 Hook**（抛错即可拒绝本次调用而不崩溃会话）。
+     - `tool.execute.after`：工具执行收敛后触发（成功与报错路径均触发）；可原地修改 `status === "completed"` 的 `event.result` 或 `status === "error"` 的 `event.error`。
+   - **`aisdk` 域（2 个）**
+     - `aisdk.sdk`：按需实例化缓存的 AI SDK Provider 时触发（支持 `{ providerID }` 过滤）；赋值 `event.sdk` 可注入动态加载或自定义的 SDK 实例。
+     - `aisdk.language`：从 SDK 解析缓存的 `LanguageModelV3` 时触发；赋值 `event.language` 可接管底层语言模型对象。
+   - **`permission` 域（1 个）**
+     - `permission.evaluate`：权限引擎在基础 `deny` 与托管 `tool.use` `deny` 短路之后、托管 `experimental.tool.auto` 之前触发；可修改 `event.effect`（`allow|ask|deny`）与拒绝 `message`。
+   - **`shell` 域（1 个）**
+     - `shell.create.before`：`Shell.create` 启动任意 Shell 进程前触发；可原地修改 `command`、`cwd`、`timeout`、`shell` 与 `env`。
+   - **`experimental.push` 域（1 个）**
+     - `experimental.push.send`：发送回合/表单/权限/插件推送通知前触发；可编辑 `attention`/`data`/`title`/`body`，或设 `skip = true` 丢弃通知（Watcher 路径下异常被隔离记录警告）。
 2. **领域状态变换 Hook（`ctx.<domain>.transform`，13 个域，[plugin/src/effect/plugin.ts](../../../references/opencode/packages/plugin/src/effect/plugin.ts)）**：
-   - 覆盖 `agent`、`command`、`integration`、`mcp`、`model`、`provider`、`reference`、`skill`、`tool`、`vcs`、`websearch`、`worktree`、`experimental.artifact`。
-   - 回调必须**严格同步** `(editor) => void`，读取状态时从干净初值惰性按序重放；异步数据由插件提前拉取后调用 `ctx.<domain>.reload()` 触发重算（[state.ts](../../../references/opencode/packages/core/src/state.ts)）。
+   回调必须**严格同步** `(editor) => void`，读取状态时从干净初值惰性按序重放；异步数据由插件提前拉取后调用 `ctx.<domain>.reload()` 触发重算（[state.ts](../../../references/opencode/packages/core/src/state.ts)）：
+   - `agent.transform`：列出、新增/更新、移除或设定默认 Agent 配置（如 `PlanPlugin` 注册只读 `plan` 代理）。
+   - `command.transform`：注册自定义斜杠命令（`name`、`description?`、`execute`）。
+   - `integration.transform`：注册外部集成与认证方式（`oauth`/`command`/`key`/`external`/`env`）。
+   - `mcp.transform`：增删改查 MCP 服务器定义。
+   - `model.transform`：筛选、覆写活跃 Provider 的模型目录及默认模型。
+   - `provider.transform`：增删改模型 Provider 与源模型清单。
+   - `reference.transform`：增删改本地或 Git 上下文引用源。
+   - `skill.transform`：增删改查技能定义。
+   - `tool.transform`：增删改查可执行工具及其命名空间。
+   - `vcs.transform`：注册版本控制后端并指定默认后端。
+   - `websearch.transform`：注册网页搜索提供方并指定默认提供方。
+   - `worktree.transform`：注册工作树管理策略（最后激活者胜出）。
+   - `experimental.artifact.transform`：增删产物发布提供方并指定默认提供方。
 3. **事件总线订阅（`ctx.event.subscribe`，[bus.ts](../../../references/opencode/packages/core/src/bus.ts)）**：
-   - 基于 `Effect.Stream` / `PubSub` 的异步只读观察通道，不能阻塞或修改触发源操作。
+   - 基于 `Effect.Stream` / `PubSub` 的异步只读观察通道（按 Location 过滤服务端事件与 `rpc.*` 事件），不能阻塞或修改触发源操作。
 
 #### 加载、确定性顺序与故障自愈
 - **固定五段激活顺序**（[supervisor.ts](../../../references/opencode/packages/core/src/plugin/supervisor.ts)）：`internal.pre`（内置修参/Plan/Goal/Provider 等）→ `SdkPlugins` → `InstancePlugins` → **用户与外部插件**（先扫描全局/项目/系统 `plugin/` 与 `plugins/` 目录，再应用 `opencode.json` `plugins` 数组，使 `"-<id>"` 可禁用已发现或内置插件）→ `internal.post`（配置覆盖、动态 Provider、以及**永远排在最后的 `ConfigPolicyPlugin`**）。
@@ -307,9 +452,53 @@ DeepSeek Harness 采用最彻底的**微内核 + IoC 插件架构**：没有把�
 1. **Cordis 五模事件总线**（[vendor/cordis/src/events.ts](../../../references/deepseek-harness/vendor/cordis/src/events.ts)）：
    - `emit`（同步遍历通知）、`parallel`（`Promise.allSettled` 并发）、`serial`（顺序异步，首个真值短路）、`bail`（同步短路）、`waterfall`（洋葱模型中间件，调用 `next()` 继续，不调用即短路，多次调用 `next()` 抛错）。支持 `{ prepend: true }` 置顶注册与 `{ global: true }` 跨作用域监听；卸载或热重载时通过 `ctx.fiber.effect` 自动反注册。
    - **层级作用域（`@deepseek-ai/dsh-scope`）**：每个 Agent 拥有独立 `agent.ctx`，事件向上沿祖先链传播，工具/守卫注册向下沿子代理继承（[scope/src/index.ts](../../../references/deepseek-harness/packages/core/scope/src/index.ts)）。
-2. **工具九阶段管道与单调 `tools.guard()`**（[tools/src/pipeline.ts](../../../references/deepseek-harness/packages/core/tools/src/pipeline.ts)、[tools/src/events.ts](../../../references/deepseek-harness/packages/core/tools/src/events.ts)）：
-   - 精确管线：`createExecution`（无损快照并 **`deepFreeze` 参数**）→ **`tools/pre-execute`**（`waterfall`，返回 `allow`/`deny`/`cancel`/`ask`）→ 用户审批 `ctx.approval`（通过 `approval/request` `waterfall`，无应答器则 Fail-Closed）→ **单调 `ctx.tools.guard()`**（同步链，只能拒绝或弃权，保证安全不变量不被监听顺序绕过）→ **`tools/execute`**（`waterfall`，仅允许包装 `exec.signal` 且底层重融合原取消信号防脱钩）→ `tool.projectContent` → **`tools/post-execute`**（`waterfall`，可接受、替换 `content`/`value`、附加 `additionalContexts` 或 `block`）→ `tool.finalizeContent` → **`tools/result`**（错误隔离通知）。
-   - 主循环与子系统核心事件还包括：`agent/created`、`agent/disposed`、`agent/pre-step`（`waterfall`，可拒绝或改写消息）、`agent/request-error`（返回 `{ kind: 'retry' }` 在当前步重试）、`agent/turn-stopping`（`serial`，想续跑就调用 `agent.steer(...)`）、`system-prompt/assemble`、`llm/stream`、`compaction/summary-error`、`fs/write-intent`/`edit-intent`/`delete-intent`/`observed`、`subagent/start`/`end`、`working-directory/access`、`webserver/*` 等。
+2. **核心 Cordis 事件与工具管道语义**（[tools/src/pipeline.ts](../../../references/deepseek-harness/packages/core/tools/src/pipeline.ts)、[tools/src/events.ts](../../../references/deepseek-harness/packages/core/tools/src/events.ts)、[agent/src/runtime-types.ts](../../../references/deepseek-harness/packages/core/agent/src/runtime-types.ts)）：
+   - **Agent 生命周期与回合循环（13）**
+     - `agent/created`（`serial`，作用域过滤）：Agent 工厂初始化后触发，在全部监听完成前挂起输入队列；抛错会导致创建失败。
+     - `agent/disposed`（`emit`，错误隔离）：Agent 静默并反注册作用域资源后、脱离会话前触发；用于资源清理。
+     - `agent/status`（`emit`）：Agent 在 `idle` 与 `running` 之间切换时触发。
+     - `agent/inbox/inserted`（`emit`）：一条 `UserMessage` 以 `followup` / `steer` / `inject` 模式写入收件箱时触发。
+     - `agent/inbox/claimed`（`emit`）：开放回合内消费收件箱消息时触发。
+     - `agent/inbox/discarded`（`emit`）：待处理收件箱消息被丢弃时触发。
+     - `agent/pre-step`（`waterfall`）：完成工具快照与系统提示词组装后、`step/start` 之前触发；返回 `{ kind: 'reject' }` 将回合记为 `blocked` 且不消耗步骤，或返回 `{ kind: 'enter', messages, startsRequestSeries? }` 改写本步输入消息。
+     - `agent/request`（`waterfall`，已弃用）：`step/start` 后、`llm.prepareCall` 前触发；可调整 `LlmCallConfig` 控制项，但修改 `provider`/`model`/`reasoningEffort` 会直接抛错。
+     - `agent/assistant-stream`（`emit`）：模型流式输出 `start` / `chunk` / `end` 进程内瞬态帧通知。
+     - `agent/request-error`（`waterfall`）：模型适配器或流式终端失败并记录 `assistant/attempt` 后触发；返回 `{ kind: 'retry' }` 在当前开放步内重试（不重跑 `pre-step`），否则抛出 `LlmError`。
+     - `agent/turn-stopping`（`serial`）：无活跃工具且 `inbox.nextStep` 为空、回合准备关闭前触发；想续跑的监听器调用 `agent.steer(...)`，随后主循环复查收件箱决定是否进入下一步。
+     - `agent/error`（`emit`）：步骤或回合失败通知。
+     - `agent-loop/config-start-failed`（`emit`，错误隔离）：循环配置启动失败通知。
+   - **工具九阶段管道与单调守卫（6 + `ctx.tools.guard`）**
+     - `tools/pre-execute`（`waterfall`，参数已提前 `deepFreeze` 不可改写）：工具分发前策略门禁，返回 `{ kind: 'allow' }`、`{ kind: 'deny', reason, info? }`、`{ kind: 'cancel' }` 或 `{ kind: 'ask', reason?, displayReason? }`（如 `auto-review` 以 `prepend: true` 挂载于此）。
+     - `ctx.tools.guard(fn)`（同步单调链，非总线事件）：在 `tools/pre-execute` 与 `ctx.approval` **之后**按全局→作用域链执行；仅能返回拒绝原因或 `undefined`（弃权），杜绝监听器顺序绕过安全不变量。
+     - `tools/execute`（`waterfall`）：包裹 `tool.execute()` 的环绕中间件（用于超时、重试、指标）；仅允许替换 `exec.signal` 且底层会重新融合原调用方信号，防止脱离外部取消。
+     - `tools/post-execute`（`waterfall`）：工具结果（含拒绝与报错）归一化并经过 `projectContent` 后触发；返回 `{ kind: 'accept', content? | value?, additionalContexts? }`（不可同时替换两者，报错时不可替换 `value`）或 `{ kind: 'block', feedback, info?, additionalContexts? }`。
+     - `tools/result`（`emit`，错误隔离）：经 `finalizeContent` 物化后的深冻结终态观测事件；观察者异常捕获记警告，不影响结果。
+     - `tools/change`（`emit`，无作用域过滤）：工具增删、可见性限制或根注册表切换通知；新增时抛错会回滚该次贡献。
+     - `tools/ptc-dispatch-log`（`waterfall`）：程序化工具调用（PTC）内部子调用日志落盘前的内容变换（如大结果溢出落盘）。
+   - **提示词、LLM、压缩与会话（10）**
+     - `system-prompt/assemble`（`waterfall`，作用域过滤）：协作式整段改写系统提示词的分节、上下文与变量。
+     - `system-prompt/change`（`emit`）：提示词提供方变更通知。
+     - `llm/stream`（`waterfall`）：包裹每次 `AsyncIterable<StreamChunk>` 模型流调用（用于回放、遥测、标题、检查点；循环构造的 `options` 已深冻结）。
+     - `llm-pi-ai/request-headers`（`waterfall`）：自定义 `pi-ai` 适配器的 HTTP 请求头。
+     - `llm/adapters-updated` / `llm/models-updated`（`emit`）：适配器或模型目录更新通知。
+     - `compaction/summary-error`（`waterfall`）：压缩摘要失败时的恢复钩子（如卸载图片）；完成持久化进展后返回 `true` 触发重试。
+     - `session/created`（`emit`）：会话创建通知（同步抛错会回滚创建）。
+     - `session/disposed`（`emit`，错误隔离）：会话销毁通知。
+     - `session/event`（`emit`，错误隔离）：会话事件持久化提交后的订阅流。
+     - `session/flush`（`parallel`）：跨持久化后端的刷盘一致性检查点。
+   - **文件系统、审批、子代理、工作区与宿主服务（14）**
+     - `fs/write-intent` / `fs/edit-intent` / `fs/delete-intent`（`waterfall`）：文件写、编辑、删除前的单槽 CAS/版本守卫推导（如读后写新鲜度检查）。
+     - `fs/observed`（`emit`）：同步记录文件存在/缺失观测事实（抛错会导致工具调用失败）。
+     - `approval/request`（`waterfall`）：将一次性审批请求路由给 Web UI、ACP 或 SDK 应答器，返回 `'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'`（无应答器即 Fail-Closed）。
+     - `permission-presets/catalog-changed`（`emit`）：权限预设目录变更通知（如实验性 `auto` 预设注册/卸载）。
+     - `subagent/start` / `subagent/end`（`emit`，错误隔离）：子代理启停生命周期通知，路由到子代理树根作用域。
+     - `subagent/provider-added` / `subagent/provider-removed`（`emit`）：子代理提供方注册变更通知。
+     - `working-directory/access`（`waterfall`）：协调工作目录校验发布与 Git/Worktree 检出操作。
+     - `workspace/session-activity`（`waterfall`）：聚合 Agent、作业、定时任务与子代理的活跃状态。
+     - `workspace/session-stop` / `workspace/session-archived` / `workspace/session-unarchiving`（`parallel`）：协调会话停止与归档/解档生命周期。
+     - `webserver/authorize`（`bail`）：宿主 Web 服务同步鉴权决策。
+     - `webserver/request` / `webserver/upgrade`（`waterfall`）：宿主 HTTP 与 WebSocket 中间件。
+     - `webserver/entry-url` / `webserver/index-inject`（`emit`）：入口 URL 与前端 HTML 注入钩子。
 3. **外部声明式 Hook 桥接插件（实验）**：
    - `@deepseek-ai/dsh-hook-protocol` + `@deepseek-ai/dsh-hooks-claude-code`（[index.ts](../../../references/deepseek-harness/packages/experimental/hooks-claude-code/src/index.ts)）与 `@deepseek-ai/dsh-hooks-codex`（[index.ts](../../../references/deepseek-harness/packages/experimental/hooks-codex/src/index.ts)）：以普通 Cordis 插件身份把外部同步 `command` 脚本映射到 `agent/created`、`agent/pre-step`、`tools/pre-execute`、`tools/post-execute`、`agent/turn-stopping`、`subagent/start`/`end`。
    - 经由 `ctx.shell` 执行（继承凭据脱敏、超时、进程组清理与壳层沙箱），串行执行并按 `deny/block > ask > allow > none` 归并，并记录 `hook/invoked` / `hook/result` 日志事件。当前仅启动时读取显式配置的 `configPath`（不自动扫项目目录），且**不执行 `updatedInput`**（与内核参数冻结一致）。另有 `@deepseek-ai/dsh-experimental-claude-code-mods` 桥接 JS Mod。
