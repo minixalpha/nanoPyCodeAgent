@@ -73,6 +73,13 @@
 
 ### 3.2 六项目核心维度总览
 
+下表的“默认失败语义”指 Hook 因崩溃、超时等原因无法给出有效结果时，系统如何处理当前操作。
+
+- **Fail-Open（失败放行）**：流程继续，后续权限检查仍然生效。
+- **Fail-Closed（失败阻断）**：系统阻止当前操作。
+
+例如，`PreToolUse` 超时时，前者让工具调用进入下一步检查，后者直接阻止调用。如果 Hook 正常返回 `deny`，两种策略都会阻止调用，因为此时 Hook 已明确拒绝。
+
 | 维度 | Claude Code | Codex | Grok Build | Pi | OpenCode V2 | DeepSeek Harness |
 | --- | --- | --- | --- | --- | --- | --- |
 | **核心抽象** | 声明式 Hook + SDK/会话回调 | 声明式 Hook（+ 传统 `notify`） | 声明式 Hook + ACP 客户端 Hook + Pager 通知 | 统一 Extension（`pi.on` + 注册表） | 3 层：Runtime `hook` + `State.transform` + `Bus` | Cordis IoC 5 模总线 + 单调 `guard` + 外部桥 |

@@ -1,0 +1,1144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Hooks 图览</title>
+<style>
+:root {
+  --ink:#192339; --muted:#637089; --line:#e2e6ef; --blue:#3759dc; --tint:#edf2ff;
+  --rail:248px; --bar:68px;
+  font:14px/1.5 "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  color:var(--ink);
+}
+* { box-sizing:border-box }
+body,h1 { margin:0 }
+body { display:flex; height:100vh; height:100dvh; overflow:hidden }
+button,input,a { color:inherit; font:inherit }
+button,a { display:inline-flex; align-items:center; justify-content:center; gap:10px; cursor:pointer;
+  text-decoration:none; background:none; border:none; border-radius:8px; padding:0 }
+button { min-width:36px; height:36px; color:#47536b }
+:where(button,a):hover { background:#f0f3fa; color:var(--blue) }
+:focus-visible { outline:3px solid #758dff; outline-offset:1px }
+[hidden] { display:none !important }
+.icon { width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none }
+aside { width:var(--rail); flex:none; display:flex; flex-direction:column; background:white; border-right:1px solid var(--line); z-index:3 }
+.brand { display:flex; align-items:center; padding:0 24px; gap:12px; height:var(--bar); flex:none;
+  font:700 21px/1 "Segoe UI",Arial,sans-serif; letter-spacing:-.65px }
+.brand svg { width:33px; height:33px }
+nav { flex:1; overflow:auto; padding:8px 14px 18px }
+h2 { font-size:12px; color:var(--muted); margin:19px 13px 11px; font-weight:500 }
+nav h2:not(:first-child) { margin-top:30px }
+aside :is(a,button) { justify-content:flex-start; width:100%; padding:0 13px; height:43px; gap:13px;
+   color:#354056; font-weight:500; margin:3px 0 }
+nav svg { width:20px; height:20px; flex:none }
+nav a[href="#deepseek"] svg { color:#4069e9 }
+nav .icon { color:#67758c }
+nav a[aria-current] { color:var(--blue); background:var(--tint); font-weight:600 }
+nav a[aria-current] .icon { color:inherit }
+nav a[aria-current]::after { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; margin-left:auto }
+footer { margin:0 15px; padding:12px 0; border-top:1px solid var(--line) }
+footer :is(a,button) { height:36px; font-size:13px; color:#5a6579 }
+footer a svg:last-child,footer kbd { margin-left:auto; width:16px }
+kbd { font-family:inherit; font-size:12px; color:#626f84; background:white;
+  display:inline-grid; place-items:center; border:1px solid #dbe0ec; border-radius:5px; min-width:21px; padding:0 4px }
+main { min-width:0; flex:1; display:flex; flex-direction:column }
+header { height:var(--bar); flex:none; border-bottom:1px solid var(--line); display:flex;
+  align-items:center; padding:0 22px; gap:10px; background:white; z-index:1 }
+.divider { width:1px; height:20px; background:var(--line); margin:0 6px; flex:none }
+h1 { font-size:18px; font-weight:650; letter-spacing:.15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#search { display:flex; align-items:center; gap:8px; padding:0 10px; height:36px; width:218px;
+  background:#f8f9fc; border:1px solid #e1e5ee; border-radius:9px; color:var(--muted); font-size:13px; margin-left:auto }
+#search .icon { width:17px }
+#search:focus-within { background:white; border-color:var(--blue); box-shadow:0 0 0 3px var(--tint) }
+#search input { background:none; min-width:0; flex:1; padding:0; outline:none; border:none; color:var(--ink) }
+#search input::placeholder { color:#798396 }
+#search button { min-width:20px; height:24px }
+#results { display:flex; gap:3px; align-items:center; white-space:nowrap; font-size:12px }
+#search:has(#results:not([hidden])) { width:290px }
+#canvas { flex:1; min-height:0; position:relative; overflow:hidden; isolation:isolate;
+  background-color:#f8fafe; background-image:radial-gradient(#dbe1ed .85px,transparent 1px); background-size:20px 20px }
+#viewport { position:absolute; inset:0; cursor:grab; touch-action:none; user-select:none; outline-offset:-4px }
+#viewport:active { cursor:grabbing }
+#chart { width:100%; height:100%; display:block; overflow:visible }
+.panel { background:#fff; border:1px solid #dfe4ed; box-shadow:0 3px 12px #26396c0c,0 1px 2px #2737570a; border-radius:13px }
+#zoom { position:absolute; bottom:24px; left:50%; transform:translateX(-50%); display:flex; align-items:center; padding:5px; gap:2px }
+#percent { width:62px; font-weight:600; font-variant-numeric:tabular-nums; font-size:13px; color:var(--ink) }
+#zoom .icon { width:18px; height:18px }
+#map { position:absolute; right:22px; bottom:23px; padding:6px; touch-action:none; cursor:crosshair; width:154px; height:108px }
+#mini { width:100%; height:100%; display:block }
+#locator { fill:#4167f51a; stroke:#4167f5; stroke-width:1.6; vector-effect:non-scaling-stroke }
+#legend { position:absolute; top:16px; left:18px; display:flex; gap:14px; padding:8px 13px; color:#46546b; font-size:12px }
+#mapButton[aria-pressed=true] { color:var(--blue); background:var(--tint) }
+dialog { border:1px solid var(--line); color:var(--ink); width:min(410px,94vw); border-radius:16px; padding:22px 26px; box-shadow:0 20px 100px #19233925 }
+dialog::backdrop,#shade { background:#16295540 }
+dialog h2 { display:flex; align-items:center; justify-content:space-between; margin:0 0 14px; color:var(--ink); font-size:18px; font-weight:650 }
+dl { margin:0 }
+dl div { display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--line); padding:10px 0 }
+dd { margin:0; color:var(--muted) }
+#shade,#mobileSearch { display:none }
+@media(min-width:821px) {
+  body.closed aside { display:none }
+}
+@media(max-width:820px) {
+  :root { --bar:56px }
+  aside { position:fixed; inset:0 auto 0 0; display:none }
+  body.open aside { display:flex }
+  body.open #shade { display:block; position:fixed; inset:0; z-index:2 }
+  header { padding:0 10px; gap:4px }
+  header .divider { display:none }
+  h1 { font-size:16px }
+  #map { width:114px; height:84px; right:12px; bottom:14px }
+  #zoom { bottom:14px }
+}
+@media(max-width:610px) {
+  #search { display:none }
+  #mobileSearch { display:flex; margin-left:auto }
+  header.finding > :not(#search) { display:none }
+  header.finding #search { display:flex; flex:1; min-width:0; height:40px }
+  #search kbd { display:none }
+  #map { bottom:76px; width:98px; height:70px }
+  #legend { left:50%; transform:translateX(-50%); white-space:nowrap; gap:8px; top:10px }
+}
+@media(max-height:620px) {
+  footer { padding:4px 0 }
+  nav { padding-top:0 }
+  #zoom { bottom:10px }
+  #map { width:95px; height:68px; bottom:10px }
+  @media(max-width:490px) { #map { bottom:68px } }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<path id="panel" d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M9 4v16"/>
+<path id="find" d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6"/>
+<path id="close" d="M6 6l12 12M18 6 6 18"/>
+<path id="expand" d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>
+<path id="shrink" d="M10 4v6H4m16 0h-6V4m0 16v-6h6M4 14h6v6"/>
+<path id="minus" d="M5 12h14"/>
+<path id="plus" d="M5 12h14M12 5v14"/>
+<path id="fit" d="M3 8V5q0-2 2-2h3m8 0h3q2 0 2 2v3m0 8v3q0 2-2 2h-3m-8 0H5q-2 0-2-2v-3M7 8h10v8H7z"/>
+<path id="mapIcon" d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/>
+<path id="up" d="m6 15 6-6 6 6"/>
+<path id="down" d="m6 9 6 6 6-6"/>
+<path id="download" d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/>
+<path id="keyboard" d="M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/>
+<path id="file" d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/>
+<path id="external" d="M6 18 18 6H8m10 0v10"/>
+<path id="tree" d="M8.5 3h7v5h-7zM2 16h7v5H2zm13 0h7v5h-7zM12 8v4m-6.5 4v-4h13v4"/>
+<path id="sequence" d="M5 3v18M19 3v18M5 8h10l-3-3m3 3-3 3m7 5H9l3-3m-3 3 3 3"/>
+<path id="shield" d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8.5 12l2.5 2.5 5-5"/>
+</defs></svg>
+<aside aria-label="图表导航">
+  <div class="brand">
+    <svg viewBox="0 0 34 34" fill="none" aria-hidden="true">
+      <rect width="34" height="34" rx="10" fill="#3859e3"/>
+      <g stroke="white" stroke-width="2.2"><circle cx="11" cy="10" r="3"/><circle cx="23" cy="11" r="3"/><circle cx="11" cy="24" r="3"/>
+        <path d="M11 13v8m12-7c0 7-12 1-12 8"/></g>
+    </svg>Agent Hooks
+  </div>
+  <nav>
+    <h2>通用视图</h2>
+    <a href="#overview"><i data-icon="tree"></i>宏观执行主干</a>
+    <a href="#turn"><i data-icon="sequence"></i>单回合交互时序</a>
+    <a href="#approval"><i data-icon="shield"></i>工具审批与守卫</a>
+    <h2>项目生命周期</h2>
+    <a href="#claude-code"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" xml:space="preserve" viewBox="0 0 4.233 4.233"><path fill="#d9704f" d="m1 2.73.726-.408.012-.036-.012-.02h-.035l-.122-.007-.415-.011-.36-.015-.35-.019-.087-.018-.082-.109.008-.054.074-.05.106.01.233.016.351.024.255.015.376.04h.06l.009-.025-.02-.015-.017-.015-.363-.246-.392-.26-.206-.15-.111-.075L.58 1.23l-.024-.155.101-.111.136.01.034.009.138.105.293.228.384.282.056.047.022-.016.003-.011-.025-.042-.209-.377-.222-.384-.1-.159-.025-.095a.5.5 0 0 1-.016-.112l.115-.157.063-.02.154.02.064.057.096.217.154.344.24.466.07.139.037.128.014.04h.024V1.66l.02-.263.036-.323L2.25.66l.012-.117.058-.14.115-.076.09.043.074.106-.01.068-.045.285-.086.447-.056.3h.033l.037-.038.152-.2.254-.319.113-.126.13-.14.085-.066h.159l.117.174-.053.18-.164.207-.135.176-.195.262-.121.21.011.016.029-.002.44-.094.237-.043.283-.049.129.06.014.061-.05.124-.304.075-.355.071-.53.126-.006.004.007.01.239.022.102.006h.25l.464.034.122.08.073.099-.012.075-.187.095-.253-.06-.59-.14-.201-.05h-.028v.016l.168.165.309.279.386.359.02.089-.05.07-.052-.008-.34-.255-.13-.115-.297-.25h-.02v.026l.068.1.361.543.02.166-.027.055-.094.032-.102-.018-.212-.297-.218-.334-.175-.299-.022.012-.104 1.118-.048.057-.113.043-.093-.071-.05-.115.05-.228.06-.296.048-.236.044-.292.026-.098-.001-.006-.022.003-.22.303-.336.453-.266.284-.064.026-.11-.057.01-.102.062-.091.368-.468.221-.29.143-.167v-.024h-.009l-.976.634-.174.022-.075-.07.01-.115.035-.037z"/></svg>Claude Code</a>
+    <a href="#codex"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
+<path d="M32.8377 17.282C33.2127 16.25 33.3072 15.218 33.2127 14.1875C33.1197 13.1571 32.7447 12.1251 32.2752 11.1876C31.4322 9.78209 30.2127 8.6571 28.8072 8.0001C27.3072 7.34461 25.7127 7.15711 24.1197 7.53211C23.3698 6.78212 22.5253 6.12512 21.5878 5.65713C20.6503 5.18913 19.5253 5.00013 18.4948 5.00013C16.8851 4.99074 15.3125 5.48246 13.9948 6.40712C12.6824 7.34311 11.7449 8.6571 11.2754 10.1571C10.1504 10.4376 9.21289 10.9071 8.27539 11.4696C7.4324 12.1251 6.77541 12.9696 6.21291 13.8126C5.36992 15.2195 5.08792 16.8125 5.27542 18.407C5.46399 19.9968 6.11605 21.496 7.1504 22.718C6.79608 23.7086 6.66795 24.7659 6.77541 25.8124C6.86991 26.8444 7.2449 27.8749 7.7129 28.8124C8.55739 30.2194 9.77538 31.3444 11.1824 31.9999C12.6824 32.6569 14.2753 32.8444 15.8698 32.4694C16.6198 33.2194 17.4628 33.8749 18.4003 34.3444C19.3378 34.8139 20.4628 34.9999 21.4948 34.9999C23.1043 35.0097 24.6769 34.5185 25.9947 33.5944C27.3072 32.6569 28.2447 31.3444 28.7127 29.8444C29.7719 29.6432 30.7682 29.1934 31.6197 28.5319C32.4627 27.8749 33.2127 27.1249 33.6822 26.1874C34.5251 24.7819 34.8071 23.1875 34.6196 21.5945C34.4322 20 33.8697 18.5015 32.8377 17.282ZM21.5878 33.0304C20.0878 33.0304 18.9628 32.5609 17.9323 31.7179C17.9323 31.7179 18.0253 31.6234 18.1198 31.6234L24.1197 28.1554C24.2862 28.0803 24.4196 27.9469 24.4947 27.7804C24.5698 27.636 24.6021 27.4731 24.5877 27.3109V18.875L27.1197 20.375V27.3124C27.1455 28.0547 27.0215 28.7945 26.755 29.4878C26.4885 30.181 26.085 30.8134 25.5687 31.3473C25.0523 31.8811 24.4337 32.3054 23.7497 32.5949C23.0658 32.8843 22.3305 33.0314 21.5878 33.0304ZM9.49488 27.8749C8.83789 26.7499 8.55739 25.4374 8.83789 24.125C8.83789 24.125 8.93239 24.2195 9.02539 24.2195L15.0253 27.6874C15.1693 27.7638 15.3325 27.7966 15.4948 27.7819C15.6823 27.7819 15.8698 27.7819 15.9628 27.6874L23.2753 23.4695V26.3749L17.1823 29.9374C16.5506 30.3042 15.8527 30.5427 15.1287 30.6393C14.4046 30.7358 13.6686 30.6884 12.9629 30.4999C11.4629 30.1249 10.2449 29.1874 9.49488 27.8749ZM7.9004 14.8445C8.56239 13.7234 9.58826 12.8627 10.8074 12.4056V19.532C10.8074 19.718 10.8074 19.907 10.9004 20C10.9755 20.1665 11.1089 20.2998 11.2754 20.375L18.5878 24.5944L16.0573 26.0944L10.0574 22.625C9.41842 22.2639 8.85742 21.7797 8.40684 21.2004C7.95627 20.6211 7.62506 19.9582 7.4324 19.25C7.05741 17.8445 7.1504 16.157 7.9004 14.8445ZM28.6197 19.625L21.3073 15.407L23.8377 13.9071L29.8377 17.375C30.7752 17.9375 31.5252 18.6875 31.9947 19.625C32.4642 20.5625 32.7447 21.5945 32.6502 22.7195C32.5603 23.7755 32.1699 24.7837 31.5252 25.6249C30.8697 26.4694 30.0252 27.1249 28.9947 27.4999V20.375C28.9947 20.1875 28.9947 20 28.9002 19.907C28.9002 19.907 28.8072 19.718 28.6197 19.625ZM31.1502 15.875C31.1502 15.875 31.0572 15.782 30.9627 15.782L24.9627 12.3126C24.7752 12.2196 24.6822 12.2196 24.4947 12.2196C24.3072 12.2196 24.1197 12.2196 24.0252 12.3126L16.7128 16.532V13.6251L22.8073 10.0626C23.7448 9.50009 24.7752 9.31259 25.9002 9.31259C26.9322 9.31259 27.9627 9.68759 28.9002 10.3446C29.7447 11.0001 30.4947 11.8446 30.8697 12.7821C31.2447 13.7196 31.3377 14.8445 31.1502 15.875ZM15.4003 21.125L12.8699 19.625V12.5946C12.8699 11.5626 13.1503 10.4376 13.7128 9.59459C14.2753 8.6571 15.1198 8.0001 16.0573 7.53211C17.0127 7.05249 18.0956 6.88812 19.1503 7.06261C20.1823 7.15711 21.2128 7.62511 22.0573 8.2821C22.0573 8.2821 21.9628 8.3751 21.8698 8.3751L15.8698 11.8446C15.7033 11.9197 15.57 12.0531 15.4948 12.2196C15.4003 12.4071 15.4003 12.5001 15.4003 12.6876V21.125ZM16.7128 18.125L19.9948 16.25L23.2753 18.125V21.875L19.9948 23.75L16.7128 21.875V18.125Z" fill="currentColor"/>
+</svg>Codex</a>
+    <a href="#grok-build"><svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M2 22 13 8h4L6 22zm2-4C-2 8 8-1 17 4l-2 2C8 3 2 10 6 16zm18-16L11 16H7L18 2zm-2 4c6 10-4 19-13 14l2-2c7 3 13-4 9-10z"/></svg>Grok Build</a>
+    <a href="#pi"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8c2-4 4-2 18-3M9 6c0 4 0 9-3 14m10-14c0 6-4 16 4 13" stroke="#8051be" stroke-width="3" stroke-linecap="round" fill="none"/></svg>Pi</a>
+    <a href="#opencode"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 2h18v20H3zM8 7v10h8V7z" fill-rule="evenodd" fill="#333643"/><path d="M8 12h8v5H8z" fill="#a6aab3"/></svg>OpenCode V2</a>
+    <a href="#deepseek"><svg aria-hidden="true" width="24" height="24" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
+<path d="M35.6638 9.91965C35.3251 9.75432 35.1785 10.0703 34.9811 10.2316C34.9131 10.2836 34.8558 10.3516 34.7985 10.413C34.3025 10.9423 33.7238 11.289 32.9678 11.2476C31.8625 11.1863 30.9186 11.533 30.0839 12.3783C29.9066 11.3356 29.3173 10.7143 28.4213 10.3143C27.9519 10.1063 27.4773 9.89965 27.148 9.44766C26.9186 9.12633 26.856 8.76767 26.7413 8.41568C26.668 8.20235 26.5946 7.98502 26.3506 7.94902C26.084 7.90769 25.98 8.13035 25.876 8.31702C25.4587 9.07967 25.2973 9.91965 25.3133 10.7703C25.3493 12.6849 26.1573 14.2102 27.764 15.2942C27.9466 15.4182 27.9933 15.5435 27.9359 15.7249C27.8266 16.0982 27.696 16.4609 27.5813 16.8355C27.508 17.0742 27.3986 17.1248 27.1426 17.0222C26.2777 16.6504 25.4919 16.1164 24.828 15.4489C23.6854 14.3449 22.6534 13.1263 21.3654 12.1716C21.067 11.9511 20.7606 11.7416 20.4468 11.5436C19.1335 10.2676 20.6201 9.21967 20.9641 9.09567C21.3241 8.965 21.0881 8.51968 19.9254 8.52501C18.7628 8.53035 17.6988 8.91834 16.3428 9.43699C16.1413 9.51421 15.934 9.57529 15.7229 9.61966C14.4557 9.38091 13.1598 9.33506 11.8789 9.48366C9.36565 9.76365 7.35902 10.953 5.88305 12.9809C4.10975 15.4182 3.69243 18.1888 4.20308 21.0768C4.74041 24.122 6.29504 26.6433 8.683 28.6139C11.1603 30.6579 14.0122 31.6592 17.2668 31.4672C19.2428 31.3539 21.4441 31.0886 23.9254 28.9873C24.552 29.2993 25.208 29.4233 26.2986 29.5166C27.1386 29.5953 27.9466 29.4766 28.5719 29.3459C29.5519 29.1379 29.4839 28.23 29.1306 28.0646C26.2573 26.726 26.888 27.2713 26.3133 26.83C27.7746 25.102 29.9746 23.3074 30.8359 17.4928C30.9026 17.0302 30.8452 16.7395 30.8359 16.3662C30.8306 16.1395 30.8826 16.0502 31.1426 16.0249C31.8639 15.95 32.5637 15.7349 33.2025 15.3915C35.0638 14.3742 35.8158 12.7049 35.9931 10.7023C36.0198 10.3956 35.9878 10.081 35.6638 9.91965ZM19.4414 27.9433C16.6562 25.754 15.3055 25.0327 14.7482 25.0634C14.2256 25.0954 14.3202 25.6913 14.4349 26.0807C14.5549 26.4647 14.7109 26.7286 14.9295 27.066C15.0815 27.2886 15.1855 27.6206 14.7789 27.87C13.8816 28.4246 12.3229 27.6833 12.2496 27.6473C10.435 26.578 8.91632 25.1673 7.84834 23.2381C6.81637 21.3808 6.21638 19.3888 6.11771 17.2622C6.09105 16.7475 6.24171 16.5662 6.7537 16.4729C7.42583 16.3442 8.11451 16.3267 8.79233 16.4209C11.6349 16.8368 14.0536 18.1075 16.0828 20.1194C17.2402 21.2661 18.1161 22.6354 19.0188 23.974C19.9788 25.3953 21.0108 26.75 22.3254 27.8593C22.7894 28.2486 23.1587 28.5446 23.5134 28.7619C22.4441 28.8819 20.6601 28.9086 19.4414 27.9433ZM20.7748 19.3568C20.7745 19.2906 20.7904 19.2253 20.8211 19.1666C20.8517 19.1078 20.8962 19.0575 20.9507 19.0198C21.0052 18.9821 21.068 18.9583 21.1337 18.9503C21.1995 18.9424 21.2662 18.9505 21.3281 18.9741C21.407 19.0024 21.475 19.0546 21.5228 19.1235C21.5706 19.1923 21.5958 19.2743 21.5947 19.3581C21.5949 19.4123 21.5843 19.4659 21.5636 19.5159C21.5428 19.5659 21.5123 19.6113 21.4738 19.6494C21.4354 19.6875 21.3897 19.7176 21.3395 19.7378C21.2893 19.7581 21.2356 19.7682 21.1814 19.7675C21.1277 19.7676 21.0745 19.7571 21.0248 19.7365C20.9752 19.7158 20.9302 19.6855 20.8925 19.6473C20.8548 19.609 20.825 19.5636 20.805 19.5138C20.785 19.4639 20.7739 19.4105 20.7748 19.3568ZM24.9213 21.4848C24.6547 21.5928 24.3893 21.6861 24.1347 21.6981C23.7516 21.7114 23.3756 21.5918 23.0707 21.3594C22.7054 21.0528 22.4441 20.8821 22.3347 20.3488C22.297 20.0881 22.3042 19.823 22.3561 19.5648C22.4494 19.1288 22.3454 18.8488 22.0374 18.5955C21.7881 18.3875 21.4694 18.3302 21.1201 18.3302C21.0005 18.3232 20.8843 18.2875 20.7814 18.2262C20.6348 18.1542 20.5148 17.9728 20.6294 17.7488C20.6668 17.6768 20.8428 17.5008 20.8854 17.4688C21.3601 17.1995 21.9081 17.2875 22.4134 17.4902C22.8827 17.6822 23.2374 18.0342 23.748 18.5328C24.2694 19.1341 24.364 19.3008 24.6613 19.7515C24.896 20.1048 25.1093 20.4674 25.2547 20.8821C25.344 21.1421 25.2293 21.3541 24.9213 21.4848Z" fill="currentColor"/>
+</svg>DeepSeek Harness</a>
+  </nav>
+  <footer>
+    <button id="shortcuts"><i data-icon="keyboard"></i>操作指南<kbd>?</kbd></button>
+    <a href="agent_hooks.md" target="_blank" rel="noopener"><i data-icon="file"></i>查看原文<i data-icon="external"></i></a>
+  </footer>
+</aside>
+<div id="shade"></div>
+<main>
+  <header>
+    <button id="sidebar" title="切换侧边栏"><i data-icon="panel"></i></button>
+    <span class="divider"></span>
+    <h1></h1>
+    <div id="search" role="search">
+      <i data-icon="find"></i>
+      <input type="text" aria-label="在当前图中查找" placeholder="查找图中内容" autocomplete="off" spellcheck="false">
+      <kbd>/</kbd>
+      <div id="results" hidden>
+        <span aria-live="polite"></span>
+        <button id="prev" title="上一个匹配项"><i data-icon="up"></i></button>
+        <button id="next" title="下一个匹配项"><i data-icon="down"></i></button>
+        <button id="clear" title="关闭搜索"><i data-icon="close"></i></button>
+      </div>
+    </div>
+    <button id="mobileSearch" title="查找图中内容"><i data-icon="find"></i></button>
+    <button id="save" title="下载当前图为 SVG"><i data-icon="download"></i></button>
+    <span class="divider"></span>
+    <button id="fullscreen" title="全屏查看"><i data-icon="expand"></i></button>
+  </header>
+  <section id="canvas">
+    <div id="viewport" tabindex="0" aria-label="图表画布，滚轮缩放，拖动平移，按 0 查看全图">
+      <svg id="chart" xmlns="http://www.w3.org/2000/svg" role="img">
+        <style>
+          text { font-family:"Segoe UI",Arial,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif }
+          .found rect { stroke:#eb9319; stroke-width:3; fill:#fff2bf }
+          .match rect { stroke:#e17709; stroke-width:4; fill:#ffe090 }
+        </style>
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M1 1 9 5 1 9" stroke="#71829d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+          </marker>
+        </defs>
+        <g id="scene"></g>
+      </svg>
+    </div>
+    <div id="legend" class="panel" hidden><span>⛔ 阻断 / 续跑</span><span>✏️ 改写 / 注入</span><span>👁 观测 / 通知</span></div>
+    <div id="zoom" class="panel">
+      <button id="out" title="缩小 (-)"><i data-icon="minus"></i></button>
+      <button id="percent" title="原始大小 (1)">100%</button>
+      <button id="in" title="放大 (+)"><i data-icon="plus"></i></button>
+      <span class="divider"></span>
+      <button id="fitAll" title="适应画布 (0)"><i data-icon="fit"></i></button>
+      <button id="mapButton" title="切换缩略图" aria-pressed="true"><i data-icon="mapIcon"></i></button>
+    </div>
+    <div id="map" class="panel" aria-hidden="true">
+      <svg id="mini"><use href="#scene"/><rect id="locator"/></svg>
+    </div>
+  </section>
+</main>
+<dialog>
+  <h2>操作指南<button title="关闭"><i data-icon="close"></i></button></h2>
+  <dl>
+    <div><dt>缩放</dt><dd>滚轮、双指捏合或 <kbd>−</kbd> <kbd>+</kbd></dd></div>
+    <div><dt>移动画布</dt><dd>拖动、方向键或点击缩略图</dd></div>
+    <div><dt>放大局部</dt><dd>双击图中任意位置</dd></div>
+    <div><dt>查看全图 / 原始大小</dt><dd><kbd>0</kbd> / <kbd>1</kbd></dd></div>
+    <div><dt>查找 / 下一个匹配项</dt><dd><kbd>/</kbd> / <kbd>Enter</kbd></dd></div>
+    <div><dt>切换图表</dt><dd><kbd>[</kbd> <kbd>]</kbd></dd></div>
+    <div><dt>退出搜索或全屏</dt><dd><kbd>Esc</kbd></dd></div>
+  </dl>
+</dialog>
+<script>
+'use strict';
+// Offline snapshot of the nine Mermaid blocks in agent_hooks.md, in source order.
+// Project graphs store the layout coordinates so opening this file needs no library.
+// Each node has an ID, its rectangle (x, y, width, height), a color and text lines.
+// Each edge has endpoint IDs, path points and, if labeled, its caption box and text.
+const diagrams = [
+{
+  "S": [
+    "会话启动 / 信任",
+    "SessionStart · Setup",
+    "project_trust · agent/created"
+  ],
+  "I": [
+    "用户输入入队",
+    "UserPromptSubmit",
+    "input · session.prompt"
+  ],
+  "C": [
+    "上下文与请求组装",
+    "before_agent_start · context",
+    "agent/pre-step · PreModelRequest"
+  ],
+  "M": [
+    "模型调用与重试",
+    "before_provider_request · llm/stream",
+    "PostModelRequest · session.retry"
+  ],
+  "T1": [
+    "工具调用前拦截",
+    "PreToolUse · tool_call",
+    "tool.execute.before · tools/pre-execute"
+  ],
+  "P": [
+    "权限与审批门禁",
+    "PermissionRequest · PermissionDenied",
+    "permission.evaluate · tools.guard"
+  ],
+  "T2": [
+    "工具执行与包装",
+    "tools/execute · shell.create.before"
+  ],
+  "T3": [
+    "工具调用后处理",
+    "PostToolUse · PostToolUseFailure",
+    "tool_result · tool.execute.after"
+  ],
+  "G": [
+    "回合收敛门禁",
+    "Stop · SubagentStop · turn_end",
+    "experimental.idle · agent/turn-stopping"
+  ],
+  "K": [
+    "维护与会话结束",
+    "PreCompact · PostCompact",
+    "ConfigChange · FileChanged · SessionEnd"
+  ]
+},
+[
+  "autonumber",
+  "participant U as User / Host",
+  "participant A as Agent Loop",
+  "participant L as LLM / Provider",
+  "participant G as Permission & Guard",
+  "participant T as Tool / Shell",
+  "Note over U,A: 会话启动阶段：SessionStart / Setup / project_trust / agent/created",
+  "U->>A: 提交用户输入",
+  "A->>A: 【输入门禁】UserPromptSubmit / input / session.prompt",
+  "alt 被阻断或吞掉 (block / handled)",
+  "A-->>U: 拒绝本次输入，不进入模型循环",
+  "else 放行 (可附加 additionalContext / 改写)",
+  "loop 回合主循环（直至正常收敛或异常终止）",
+  "A->>A: 【上下文组装】before_agent_start / context / agent/pre-step / session.context",
+  "A->>L: 【请求前】PreModelRequest / before_provider_request / llm/stream / http.request",
+  "alt 模型调用失败 (API Error / Rate Limit)",
+  "L-->>A: Error",
+  "A->>A: 【重试判定】session.retry / agent/request-error",
+  "Note right of A: 若重试耗尽：触发 StopFailure / agent/error 并退出循环",
+  "else 模型返回成功",
+  "L-->>A: 【响应/流式】PostModelRequest / after_provider_response / assistant-stream",
+  "opt 模型请求调用工具（可多次/并行）",
+  "A->>G: 【工具前拦截】PreToolUse / tool_call / tool.execute.before / tools/pre-execute",
+  "G->>G: 【权限与守卫】PermissionRequest / permission.evaluate / approval/request → tools.guard",
+  "alt 被 Hook、策略或人工拒绝",
+  "G-->>A: Deny (触发 PermissionDenied 或走 PostToolUseFailure / tools/post-execute)",
+  "else 放行（可能已改写参数）",
+  "G->>T: 【执行包裹】tools/execute / shell.create.before",
+  "T-->>A: 工具返回（成功或报错）",
+  "A->>A: 【工具后处理】PostToolUse / PostToolUseFailure / tool_result / tool.execute.after",
+  "end",
+  "Note over A,L: 工具结果写回上下文，进入下一轮 LLM 推理",
+  "end",
+  "opt 本步无工具调用，准备结束回合",
+  "A->>A: 【收敛门禁】Stop / turn_end / experimental.idle / agent/turn-stopping",
+  "alt Hook 阻断并注入反馈 / steer（受防死循环上限约束）",
+  "Note right of A: 将反馈注入上下文，继续下一轮 loop",
+  "else 放行收敛",
+  "A-->>U: 结束回合（触发 AfterAgent / agent_settled / TeammateIdle）",
+  "end",
+  "end",
+  "end",
+  "end",
+  "end",
+  "Note over U,A: 会话退出阶段：SessionEnd / session_shutdown / session/disposed"
+],
+[
+  "participant H as User / Policy Hook",
+  "participant P as Core Permission / Static Policy",
+  "participant U as Human / Auto Reviewer",
+  "participant G as Monotonic Guard (不可绕过)",
+  "participant T as Tool Execution",
+  "rect rgba(120, 120, 120, 0.08)",
+  "Note over H,T: 1. Claude Code：Hook 在前，但 allow 必须经 settings.json 复核",
+  "H->>P: ① PreToolUse (allow / deny / ask / updatedInput)",
+  "Note right of P: 若 PreToolUse=allow，仍须复核 settings.json 的 deny/ask",
+  "P->>H: ② 若需弹窗审批：触发 PermissionRequest (可代答 allow/deny)",
+  "P->>U: ③ 若未决：人工弹窗或自动分类器（被分类器拒权 → PermissionDenied）",
+  "U->>T: ④ 执行工具 → PostToolUse / PostToolUseFailure",
+  "end",
+  "rect rgba(120, 120, 120, 0.08)",
+  "Note over H,T: 2. Codex：PreToolUse 拒/改参 → PermissionRequest 位于 Guardian/弹窗之前",
+  "H->>P: ① PreToolUse (deny 或 allow+updatedInput；禁改环境选择器)",
+  "P->>H: ② 若需审批：先触发 PermissionRequest (Environment Hook 禁 allow；needs_verdict 禁跳过)",
+  "H->>U: ③ 若未决：Guardian 自动审查或人工审批",
+  "U->>T: ④ 执行工具 → 仅成功时触发 PostToolUse",
+  "end",
+  "rect rgba(120, 120, 120, 0.08)",
+  "Note over H,T: 3. OpenCode V2：先修参/重定向，执行体内再走“托管 deny → Hook → 托管 auto”夹心门禁",
+  "H->>T: ① tool.execute.before (修参/重定向工具，或抛 Tool.Error 拒绝)",
+  "T->>P: ② 工具体内调用 ctx.ask：先短路基础 deny 与托管 tool.use deny",
+  "P->>H: ③ 触发 permission.evaluate (修改 allow/ask/deny)",
+  "H->>G: ④ 强制执行托管 experimental.tool.auto 限制（ConfigPolicyPlugin 末位兜底）",
+  "G->>T: ⑤ shell.create.before → 执行 → tool.execute.after (成败均触发)",
+  "end",
+  "rect rgba(120, 120, 120, 0.08)",
+  "Note over H,T: 4. DeepSeek Harness：参数先 deepFreeze，单调 Guard 压轴（无 allow 返回值）",
+  "H->>U: ① tools/pre-execute (waterfall，参数已冻结不可改；返回 allow/deny/ask)",
+  "U->>G: ② 若为 ask：路由 approval/request（无应答器则 Fail-Closed）",
+  "G->>T: ③ ctx.tools.guard 单调链（只能拒绝或弃权，彻底杜绝顺序绕过）",
+  "T->>T: ④ tools/execute → tools/post-execute → tools/result",
+  "end"
+],
+{"width":2560,"height":1857,"start":"cc_boot",
+"groups":[
+["cc_turn",257,484,2009,905,"回合主循环（Turn）",275],
+["cc_tool",278,652,1307,715,"单次工具调用（Tool Call）",693],
+["side",750,1427,1060,418,"旁路 / 按需事件（非主干固定顺序）",768]],
+"nodes":[
+["cc_boot",736,12,214,53,"blue",["启动 / 工作区信任检查"]],
+["cc_setup",641,109,403,76,"violet",["Setup ✏️","(--init / --maintenance，含 CLAUDE_ENV_FILE)"]],
+["cc_ss",678,229,330,76,"violet",["SessionStart ✏️","(startup / resume / clear / compact)"]],
+["cc_ups",716,349,253,76,"gold",["UserPromptSubmit ⛔✏️","(斜杠解析后、入模型前)"]],
+["cc_drop",12,529,215,53,"blue",["擦除提示词，中止本轮"]],
+["cc_llm",1337,517,328,76,"teal",["LLM 采样推理","(完成后触发内部 PostSamplingHook 👁)"]],
+["cc_sf",2047,831,189,76,"teal",["StopFailure 👁","(替代 Stop 防死循环)"]],
+["cc_stop",1630,685,228,76,"gold",["Stop ⛔","(传入 stop_hook_active)"]],
+["cc_ti",1715,843,188,53,"gold",["TeammateIdle ⛔"]],
+["cc_ptu",307,685,326,76,"gold",["PreToolUse ⛔✏️","(matcher + if 预过滤 / updatedInput)"]],
+["cc_rej",468,1135,197,53,"slate",["拒绝执行并反馈模型"]],
+["cc_pol",726,831,185,76,"gold",["settings.json","deny / ask 规则复核"]],
+["cc_pr",692,977,253,76,"gold",["PermissionRequest ⛔✏️","(首答裁定 allow / deny)"]],
+["cc_pd",787,1123,220,76,"violet",["PermissionDenied ✏️","(可返回 retry: true)"]],
+["cc_exec",1045,1135,142,53,"slate",["执行工具"]],
+["cc_post",1050,1269,231,76,"violet",["PostToolUse ⛔✏️","(可改 MCP 输出 / 注入反馈)"]],
+["cc_postf",1319,1269,236,76,"violet",["PostToolUseFailure ✏️","(可注入上下文/反馈)"]],
+["cc_se",2295,977,253,76,"blue",["SessionEnd 👁","(默认 1.5s，清理会话级 Hook)"]],
+["side0",772,1482,1016,53,"slate",["压缩：PreCompact ✏️ (仅拼装指令) → PostCompact 👁"]],
+["side1",772,1548,1016,53,"slate",["子代理：SubagentStart ✏️ → (子代理独立循环) → SubagentStop ⛔"]],
+["side2",772,1614,1016,53,"slate",["任务：TaskCreated ⛔ (阻断即删除任务) · TaskCompleted ⛔"]],
+["side3",772,1680,1016,76,"slate",["环境与配置：CwdChanged ✏️ · FileChanged ✏️ (watchPaths) · ConfigChange ⛔ (policy 不可阻断) ·","InstructionsLoaded 👁 · WorktreeCreate ✏️ / WorktreeRemove 👁"]],
+["side4",772,1769,1016,53,"slate",["交互与扩展入口：Elicitation ⛔✏️ → ElicitationResult ⛔✏️ · Notification 👁 · StatusLine · FileSuggestion"]]],
+"edges":[
+["cc_boot","cc_setup",[[843,65],[843,109]]],
+["cc_setup","cc_ss",[[843,185],[843,229]]],
+["cc_ss","cc_ups",[[843,305],[843,349]]],
+["cc_ups","cc_drop",[[716,400],[120,460],[120,529]],120,460,120,26,["Exit 2 / block"]],
+["cc_ptu","cc_rej",[[470,761],[470,1088],[531,1135]],470,942,116,26,["deny / Exit 2"]],
+["cc_ptu","cc_pol",[[633,757],[819,796],[819,831]],819,796,157,26,["allow / ask / 无裁决"]],
+["cc_pol","cc_pr",[[819,907],[819,977]],819,942,81,26,["需要审批"]],
+["cc_pr","cc_pd",[[819,1053],[819,1088],[856,1123]],819,1088,170,26,["未决且自动分类器拒绝"]],
+["cc_pr","cc_rej",[[692,1049],[546,1088],[559,1135]],546,1088,57,26,["deny"]],
+["cc_pol","cc_exec",[[911,901],[1030,942],[1030,1088],[1084,1135]],1030,1015,52,26,["放行"]],
+["cc_pr","cc_exec",[[945,1040],[1192,1088],[1143,1135]],1192,1088,58,26,["allow"]],
+["cc_exec","cc_post",[[1116,1188],[1116,1234],[1140,1269]],1116,1234,52,26,["成功"]],
+["cc_exec","cc_postf",[[1187,1185],[1336,1234],[1385,1269]],1336,1234,96,26,["失败或中断"]],
+["cc_llm","cc_sf",[[1665,574],[2141,628],[2141,831]],2141,723,79,26,["API 报错"]],
+["cc_llm","cc_ptu",[[1337,567],[470,628],[470,685]],470,628,111,26,["产生工具调用"]],
+["cc_rej","cc_llm",[[601,1135],[663,1088],[663,628],[1337,569]]],
+["cc_pd","cc_llm",[[941,1123],[983,1088],[983,628],[1337,578]]],
+["cc_post","cc_llm",[[1218,1269],[1267,1234],[1267,628],[1379,593]]],
+["cc_postf","cc_llm",[[1470,1269],[1501,1234],[1501,593]]],
+["cc_llm","cc_stop",[[1587,593],[1667,628],[1667,663],[1695,685]],1667,628,111,26,["无待执行工具"]],
+["cc_stop","cc_llm",[[1793,685],[1821,663],[1821,628],[1665,592]],1821,628,155,26,["Exit 2 / block 续跑"]],
+["cc_stop","cc_ti",[[1744,761],[1744,796],[1785,843]],1744,796,170,26,["放行（团队协作模式）"]],
+["cc_ti","cc_llm",[[1867,843],[1970,796],[1970,612],[1665,581]],1970,723,111,26,["阻断继续工作"]],
+["cc_ups","cc_llm",[[969,401],[1501,460],[1501,517]],1501,460,144,26,["放行 + 注入上下文"]],
+["cc_ti","cc_se",[[1809,896],[1809,942],[2295,1000]],1809,942,125,26,["进入空闲 / 退出"]],
+["cc_sf","cc_se",[[2141,907],[2141,942],[2295,982]]]]},
+{"width":3296,"height":1931,"start":"cx_boot",
+"groups":[
+["cx_turn",335,413,2519,1248,"回合主循环（Turn）",353],
+["cx_tool",356,824,1506,815,"单次工具调用（Tool Call）",374],
+["side",1118,1699,1060,220,"旁路 / 按需事件（非主干固定顺序）",1136]],
+"nodes":[
+["cx_boot",759,12,277,76,"blue",["启动：逐 Hook SHA-256 审批","与插件目录树完整性校验"]],
+["cx_ss",706,132,383,76,"gold",["SessionStart ⛔✏️","(startup / resume / clear / compact / fork)"]],
+["cx_abort",75,458,144,53,"blue",["中止当前回合"]],
+["cx_ups",875,278,285,76,"gold",["UserPromptSubmit ⛔✏️","(初始输入或中途 steering 落盘前)"]],
+["cx_pmr",1587,446,315,76,"teal",["PreModelRequest 👁","(每次 sampling / compaction 尝试前)"]],
+["cx_llm",1897,566,142,53,"slate",["LLM 调用"]],
+["cx_postmr",1834,689,268,76,"teal",["PostModelRequest 👁","(完成/失败/取消；MCP 可计预算)"]],
+["cx_int",2580,1003,178,76,"teal",["Interrupt 👁","(仅根会话，1s–3s)"]],
+["cx_stop",2249,857,157,76,"gold",["Stop ⛔","(根会话收敛门禁)"]],
+["cx_aa",1891,1003,323,76,"teal",["AfterAgent 👁","(传统 notify，异步 fire-and-forget)"]],
+["cx_done",2252,1015,290,53,"slate",["立即停止（压制 AfterAgent）"]],
+["cx_ptu",459,857,401,76,"gold",["PreToolUse ⛔✏️","(deny 或 allow + updatedInput；禁改环境选择器)"]],
+["cx_rej",655,1418,197,53,"slate",["拒绝执行并反馈模型"]],
+["cx_need",721,1015,161,53,"gold",["是否需要审批？"]],
+["cx_pr",614,1149,374,76,"gold",["PermissionRequest ⛔","(在 Guardian / 人工弹窗之前；任意 Deny 胜出)"]],
+["cx_guard",677,1295,282,53,"slate",["Guardian 自动审查 / 人工审批"]],
+["cx_exec",1195,1418,142,53,"slate",["执行工具"]],
+["cx_post",1206,1541,220,76,"violet",["PostToolUse ⛔✏️","(可替换反馈；失败不触发)"]],
+["cx_err",1464,1553,368,53,"slate",["直接返回工具错误（跳过 PostToolUse）"]],
+["cx_se",2883,1149,401,76,"blue",["SessionEnd 👁","(根会话关闭 MCP/exec 后清理，不支持 mcp_tool)"]],
+["side0",1140,1754,1016,76,"slate",["压缩：PreCompact ⛔ → (Pre/PostModelRequest) → PostCompact ⛔ → 回合内自动压缩后补发 SessionStart(","compact)"]],
+["side1",1140,1843,1016,53,"slate",["子代理：SubagentStart ✏️ (跳过内部系统子代理) → (子代理独立循环) → SubagentStop ⛔"]]],
+"edges":[
+["cx_boot","cx_ss",[[898,88],[898,132]]],
+["cx_ss","cx_abort",[[706,187],[81,243],[81,424],[118,458]],81,316,137,26,["continue: false"]],
+["cx_ss","cx_ups",[[960,208],[1018,243],[1018,278]],1018,243,193,26,["放行 + developer 上下文"]],
+["cx_ups","cx_abort",[[875,330],[274,389],[274,424],[203,458]],274,389,249,26,["block / Exit 2 / continue: false"]],
+["cx_pmr","cx_llm",[[1886,522],[1968,544],[1968,566]]],
+["cx_llm","cx_postmr",[[1968,619],[1968,689]]],
+["cx_ptu","cx_rej",[[582,933],[510,968],[510,1383],[655,1420]],510,1187,116,26,["deny / Exit 2"]],
+["cx_ptu","cx_need",[[733,933],[801,968],[801,1015]],801,968,110,26,["放行 / 已改参"]],
+["cx_need","cx_pr",[[801,1068],[801,1149]],801,1114,37,26,["是"]],
+["cx_pr","cx_rej",[[691,1225],[589,1260],[589,1383],[682,1418]],589,1322,116,26,["deny / Exit 2"]],
+["cx_pr","cx_guard",[[810,1225],[818,1260],[818,1295]],818,1260,52,26,["未决"]],
+["cx_guard","cx_rej",[[818,1348],[818,1383],[781,1418]],818,1383,52,26,["拒绝"]],
+["cx_guard","cx_exec",[[953,1348],[1131,1383],[1208,1418]],1131,1383,52,26,["放行"]],
+["cx_pr","cx_exec",[[988,1219],[1230,1260],[1230,1383],[1250,1418]],1230,1322,336,26,["allow (非 Environment 且非 needs_verdict)"]],
+["cx_need","cx_exec",[[882,1051],[1419,1114],[1419,1383],[1332,1418]],1419,1260,37,26,["否"]],
+["cx_exec","cx_post",[[1266,1471],[1266,1506],[1290,1541]],1266,1506,52,26,["成功"]],
+["cx_exec","cx_err",[[1337,1463],[1506,1506],[1596,1553]],1506,1506,52,26,["失败"]],
+["cx_postmr","cx_int",[[2102,741],[2669,800],[2669,1003]],2669,895,327,26,["用户中断 (TurnAbortReason::Interrupted)"]],
+["cx_postmr","cx_ptu",[[1834,734],[660,800],[660,857]],660,800,111,26,["产生工具调用"]],
+["cx_rej","cx_pmr",[[852,1423],[1041,1383],[1041,544],[1587,497]]],
+["cx_post","cx_pmr",[[1390,1541],[1459,1506],[1459,544],[1587,517]]],
+["cx_err","cx_pmr",[[1683,1553],[1744,1506],[1744,522]]],
+["cx_postmr","cx_stop",[[1968,765],[1968,835],[2249,882]],1968,800,125,26,["无后续工具调用"]],
+["cx_stop","cx_pmr",[[2406,871],[2523,835],[2523,544],[1902,496]],2523,654,333,26,["block / Exit 2 (置 stop_hook_active=true)"]],
+["cx_stop","cx_aa",[[2249,916],[2053,968],[2053,1003]],2053,968,201,26,["放行且非 continue: false"]],
+["cx_stop","cx_done",[[2364,933],[2397,968],[2397,1015]],2397,968,137,26,["continue: false"]],
+["cx_ups","cx_pmr",[[1160,330],[1744,389],[1744,446]],1744,389,129,26,["放行 + 附加消息"]],
+["cx_aa","cx_se",[[2053,1079],[2053,1114],[2883,1173]]],
+["cx_done","cx_se",[[2397,1068],[2397,1114],[2883,1166]]],
+["cx_int","cx_se",[[2669,1079],[2669,1114],[2883,1152]]]]},
+{"width":3225,"height":1313,"start":"gb_boot",
+"groups":[
+["gb_turn",382,244,2428,756,"回合主循环（Turn）",400],
+["gb_tool",403,389,1452,589,"单次工具调用（Tool Call）",690],
+["side",1083,1038,1060,263,"旁路 / 按需事件（非主干固定顺序）",1101]],
+"nodes":[
+["gb_boot",646,12,338,53,"blue",["会话新建（trusted_folders 校验）"]],
+["gb_ss",417,109,371,76,"teal",["SessionStart 👁","(spawn_local 后台异步，不阻塞 session/new)"]],
+["gb_ups",826,109,403,76,"gold",["UserPromptSubmit ⛔","(兼容 beforeSubmitPrompt；合成/子代理仅观测)"]],
+["gb_drop",12,277,340,53,"blue",["拒绝提示词且不入历史，暂停排队输入"]],
+["gb_llm",1697,277,142,53,"slate",["LLM 推理"]],
+["gb_stop",1952,422,192,76,"gold",["Stop ⛔","(单回合最多续跑 8 次)"]],
+["gb_sf",2276,422,233,76,"teal",["StopFailure 👁","(异步 FIFO TurnEndQueue)"]],
+["gb_sc",2547,422,233,76,"teal",["StopCancelled 👁","(异步 FIFO TurnEndQueue)"]],
+["gb_ptu",432,422,438,76,"gold",["PreToolUse ⛔✏️","(首拒短路 / ask / updatedInput 校验失败 Fail-Closed)"]],
+["gb_rej",704,580,142,53,"slate",["阻断调用"]],
+["gb_pm",957,568,196,76,"gold",["Plan 编辑门禁 +","PermissionManager"]],
+["gb_pd",1009,714,220,76,"teal",["PermissionDenied 👁","(Cancelled 不触发)"]],
+["gb_exec",1267,726,142,53,"slate",["执行工具"]],
+["gb_post",1242,880,300,76,"violet",["PostToolUse ⛔✏️","(updatedToolOutput 仅改模型视图)"]],
+["gb_postf",1580,880,245,76,"violet",["PostToolUseFailure ✏️","(仅递送 additionalContext)"]],
+["gb_end_prep",2839,568,374,76,"slate",["会话销毁：合入未完成 SessionStart","→ 补发观测 Stop(shutdown/channel_closed)"]],
+["gb_se",2927,714,197,76,"blue",["SessionEnd 👁","(默认 1.5s，上限 60s)"]],
+["side0",1105,1093,1016,53,"slate",["压缩：PreCompact 👁 → PostCompact 👁 (manual / auto)"]],
+["side1",1105,1159,1016,53,"slate",["子代理：SubagentStart 👁 → (子代理独立循环) → SubagentStop ⛔ (同样受 8 次续跑上限)"]],
+["side2",1105,1225,1016,53,"slate",["通知：Notification 👁 (permission_prompt / agent_error / idle_prompt) · Pager 独立通知 Hook"]]],
+"edges":[
+["gb_boot","gb_ss",[[698,65],[602,87],[602,109]]],
+["gb_boot","gb_ups",[[931,65],[1027,87],[1027,109]]],
+["gb_ups","gb_drop",[[848,185],[790,209],[182,220],[182,277]],182,220,199,26,["人类主会话 block / Exit 2"]],
+["gb_ptu","gb_rej",[[651,498],[651,533],[730,580]],651,533,189,26,["deny / Exit 2 / 校验失败"]],
+["gb_ptu","gb_pm",[[861,498],[1055,533],[1055,568]],1055,533,165,26,["放行 / ask (强制确认)"]],
+["gb_pm","gb_pd",[[1055,644],[1055,679],[1085,714]],1055,679,198,26,["PolicyDeny / 用户 Reject"]],
+["gb_pm","gb_exec",[[1153,631],[1338,679],[1338,726]],1338,679,52,26,["放行"]],
+["gb_exec","gb_post",[[1338,779],[1338,835],[1367,880]],1338,835,175,46,["Ok 且非 MCP 错误","(含非零退出内置 Shell)"]],
+["gb_exec","gb_postf",[[1409,775],[1594,835],[1653,880]],1594,835,147,26,["MCP 错误或硬 Err"]],
+["gb_llm","gb_ptu",[[1697,307],[651,365],[651,422]],651,365,111,26,["产生工具调用"]],
+["gb_rej","gb_llm",[[820,580],[900,533],[900,365],[1697,309]]],
+["gb_pd","gb_llm",[[1163,714],[1205,679],[1205,365],[1697,311]]],
+["gb_post","gb_llm",[[1441,880],[1500,835],[1500,365],[1697,320]]],
+["gb_postf","gb_llm",[[1732,880],[1768,835],[1768,330]]],
+["gb_llm","gb_stop",[[1837,330],[1928,365],[1928,400],[1972,422]],1928,365,170,26,["正常完成（三者互斥）"]],
+["gb_stop","gb_llm",[[2125,422],[2169,400],[2169,365],[1839,314]],2169,365,271,26,["block / Exit 2 / additionalContext"]],
+["gb_llm","gb_sf",[[1839,303],[2307,329],[2392,365],[2392,422]],2392,365,79,26,["API 报错"]],
+["gb_llm","gb_sc",[[1839,291],[2520,313],[2663,365],[2663,422]],2663,365,154,26,["中断 / 拒权 / 达上限"]],
+["gb_ups","gb_llm",[[1229,167],[1768,220],[1768,277]],1768,220,52,26,["放行"]],
+["gb_stop","gb_end_prep",[[2048,498],[2048,533],[2839,592]],2048,533,181,26,["放行 / continue: false"]],
+["gb_sf","gb_end_prep",[[2392,498],[2392,533],[2839,584]]],
+["gb_sc","gb_end_prep",[[2663,498],[2663,533],[2839,568]]],
+["gb_end_prep","gb_se",[[3026,644],[3026,714]]]]},
+{"width":1730,"height":3369,"start":"pi_p1",
+"groups":[
+["pi_run",539,827,1179,2037,"Agent 轮次（Agent Run）",557],
+["pi_turn",582,1066,1115,1361,"单回合（Turn）",600],
+["pi_tool",1084,1714,592,571,"单次工具调用（Tool Call）",1102],
+["side",335,3048,1060,309,"会话切换、压缩与 UI 旁路事件（41 事件其余部分）",353]],
+"nodes":[
+["pi_p1",219,12,363,53,"blue",["第一阶段启动：仅加载全局 / CLI -e 扩展"]],
+["pi_trust",304,109,192,76,"gold",["project_trust ⛔","(首个 yes / no 胜出)"]],
+["pi_p2",105,255,337,53,"slate",["第二阶段：加载项目 .pi/extensions/"]],
+["pi_ss",304,352,192,53,"teal",["session_start 👁"]],
+["pi_res",252,449,296,76,"violet",["resources_discover ✏️","(累加 skill / prompt / theme 路径)"]],
+["pi_in_type",328,569,144,53,"gold",["用户输入类型"]],
+["pi_ub",12,692,387,76,"violet",["user_bash ⛔✏️","(抛错 Fail-Closed，可接管 operations/result)"]],
+["pi_in",437,692,316,76,"gold",["input ⛔✏️","(transform 链式改写 / handled 吞掉)"]],
+["pi_idle_wait",276,872,233,53,"blue",["吞掉输入，等待下次输入"]],
+["pi_bas",829,860,326,76,"violet",["before_agent_start ✏️","(注入 message / 覆写 systemPrompt)"]],
+["pi_as",904,980,176,53,"teal",["agent_start 👁"]],
+["pi_ae",1099,2497,155,53,"teal",["agent_end 👁"]],
+["pi_abs",577,2620,280,76,"gold",["agent_before_settle ✏️","(可追加条目并设 continue: true)"]],
+["pi_settled",790,2766,192,76,"teal",["agent_settled 👁","(真正进入空闲态)"]],
+["pi_ts",909,1099,166,53,"teal",["turn_start 👁"]],
+["pi_ctx",1135,1196,261,76,"violet",["context ✏️ (不含 system)","→ context_with_system ✏️"]],
+["pi_http",1122,1316,288,99,"violet",["cache_warming_decision ✏️","→ before_provider_headers ✏️","→ before_provider_request ✏️"]],
+["pi_resp",1117,1459,298,76,"teal",["after_provider_response 👁","→ provider_stream_event 👁"]],
+["pi_msg",1061,1579,409,76,"violet",["message_start 👁 → message_update 👁","→ message_end ✏️ (锁定 role)"]],
+["pi_te",993,2329,366,76,"violet",["turn_end ✏️","(可行动边界：编辑草稿 entries 与 continue)"]],
+["pi_tes",1290,1747,261,53,"teal",["tool_execution_start 👁"]],
+["pi_tc",1208,1844,425,76,"gold",["tool_call ⛔✏️","(异常 Fail-Closed；可改 input / block / terminate)"]],
+["pi_exec",1126,1990,373,53,"teal",["执行工具 → tool_execution_update 👁"]],
+["pi_tr",1158,2113,309,53,"violet",["tool_result ✏️ (字段级链式合并)"]],
+["pi_tee",1301,2210,240,53,"teal",["tool_execution_end 👁"]],
+["pi_shut",755,2934,263,76,"blue",["session_shutdown 👁","(触发 invalidate 失效旧上下文)"]],
+["side0",357,3103,1016,76,"slate",["会话操作：session_before_switch ⛔ · session_before_fork ⛔ · session_before_tree ⛔✏️ →","session_tree 👁 · session_info_changed 👁"]],
+["side1",357,3192,1016,53,"slate",["压缩：session_before_compact ⛔✏️ (可替换压缩实现) → session_compact 👁 / session_compact_failed 👁"]],
+["side2",357,3258,1016,76,"slate",["配置与交互：model_select 👁 · thinking_level_select 👁 · ui_prompt_start / ui_prompt_end 👁 ·","mcp_servers_change 👁"]]],
+"edges":[
+["pi_p1","pi_trust",[[400,65],[400,109]]],
+["pi_trust","pi_p2",[[334,185],[274,220],[274,255]],274,220,119,26,["trusted: yes"]],
+["pi_trust","pi_ss",[[466,185],[527,220],[527,330],[469,352]],527,282,110,26,["trusted: no"]],
+["pi_p2","pi_ss",[[274,308],[274,330],[331,352]]],
+["pi_ss","pi_res",[[400,405],[400,449]]],
+["pi_res","pi_in_type",[[400,525],[400,569]]],
+["pi_in_type","pi_ub",[[328,618],[206,657],[206,692]],206,657,136,26,["直接 ! Shell 命令"]],
+["pi_in_type","pi_in",[[472,618],[595,657],[595,692]],595,657,180,26,["普通提示词 / RPC / 扩展"]],
+["pi_in","pi_idle_wait",[[490,768],[393,803],[393,872]],393,803,79,26,["handled"]],
+["pi_bas","pi_as",[[992,936],[992,980]]],
+["pi_ts","pi_ctx",[[1075,1140],[1266,1174],[1266,1196]]],
+["pi_ctx","pi_http",[[1266,1272],[1266,1316]]],
+["pi_http","pi_resp",[[1266,1415],[1266,1459]]],
+["pi_resp","pi_msg",[[1266,1535],[1266,1579]]],
+["pi_tes","pi_tc",[[1421,1800],[1421,1844]]],
+["pi_tc","pi_exec",[[1365,1920],[1313,1955],[1313,1990]],1313,1955,52,26,["放行"]],
+["pi_exec","pi_tr",[[1313,2043],[1313,2113]]],
+["pi_tc","pi_tee",[[1477,1920],[1529,1955],[1529,2188],[1480,2210]],1529,2078,62,26,["block"]],
+["pi_tr","pi_tee",[[1313,2166],[1313,2188],[1362,2210]]],
+["pi_msg","pi_tes",[[1346,1655],[1421,1690],[1421,1747]],1421,1690,96,26,["含工具调用"]],
+["pi_tee","pi_te",[[1421,2263],[1421,2307],[1331,2329]]],
+["pi_msg","pi_te",[[1135,1655],[1015,1690],[1015,2307],[1074,2329]],1015,2017,96,26,["无工具调用"]],
+["pi_as","pi_ts",[[992,1033],[992,1099]]],
+["pi_te","pi_ts",[[993,2335],[831,2307],[831,1174],[909,1150]],831,1774,225,26,["有工具结果或 continue: true"]],
+["pi_te","pi_ae",[[1176,2405],[1176,2497]],1176,2462,81,26,["回合结束"]],
+["pi_ae","pi_abs",[[1099,2537],[823,2585],[772,2620]],823,2585,81,26,["未被中断"]],
+["pi_abs","pi_ts",[[701,2620],[686,2585],[686,1174],[909,1139]],686,1882,166,26,["continue: true 续跑"]],
+["pi_ae","pi_settled",[[1254,2537],[1519,2585],[1519,2731],[982,2793]],1519,2658,186,26,["被中断 (aborted: true)"]],
+["pi_abs","pi_settled",[[717,2696],[717,2731],[798,2766]],717,2731,52,26,["放行"]],
+["pi_in","pi_bas",[[753,759],[992,803],[992,860]],992,803,185,26,["continue / transform"]],
+["pi_settled","pi_shut",[[886,2842],[886,2934]],886,2899,183,26,["退出 / 重载 / 切换 / 分叉"]]]},
+{"width":2845,"height":2141,"start":"oc_boot",
+"groups":[
+["oc_turn",12,384,2649,1332,"会话主循环（Session Loop）",30],
+["oc_net",863,646,1443,445,"模型与传输层（可按 providerID 过滤）",881],
+["oc_tool",33,960,809,734,"单次工具调用（直接 / Code Mode / 嵌套 tool.call）",154],
+["side",893,1754,1060,375,"辅助模型、分支、推送与只读事件总线",911]],
+"nodes":[
+["oc_boot",702,12,488,99,"blue",["五段激活顺序加载插件","internal.pre → Sdk → Instance → User → internal.post(","ConfigPolicyPlugin)"]],
+["oc_tr",726,155,440,76,"violet",["13 域 *.transform ✏️","(读取领域状态时从初值同步重放；抛错则自动禁用该插件)"]],
+["oc_prompt",728,275,437,76,"violet",["session.prompt ✏️","(物化附件/技能并入队 SessionInbox 前改写或设 steer)"]],
+["oc_mr",751,417,391,76,"violet",["session.experimental.model.resolve ✏️","(同 providerID 内动态选模型)"]],
+["oc_ctx",760,537,372,76,"violet",["session.context ✏️","(修改 system / messages / options / tools)"]],
+["oc_idle",2336,993,296,76,"gold",["session.experimental.idle ⛔","(中断 / 失败 / 纯控制跳过)"]],
+["oc_sdk",1123,679,443,76,"violet",["aisdk.sdk ✏️ → aisdk.language ✏️","→ session.model.request ✏️ (改 baseURL / headers)"]],
+["oc_http",1679,825,459,76,"violet",["session.http.request ✏️ (可赋值 response 短路)","→ session.http.response ✏️"]],
+["oc_ws",1256,825,385,76,"violet",["session.experimental.ws.handshake ✏️","→ ws.send ✏️ / ws.receive ✏️"]],
+["oc_retry",1233,993,188,76,"gold",["session.retry ✏️","(改写 retry / delay)"]],
+["oc_tb",348,993,368,76,"gold",["tool.execute.before ⛔✏️","(改 input / 重定向 tool / 抛 Tool.Error 拒绝)"]],
+["oc_perm",357,1161,350,122,"violet",["工具体内 ctx.ask 夹心门禁：","① 基础与托管 tool.use deny 短路","② permission.evaluate ⛔✏️","③ 托管 experimental.tool.auto 强制校验"]],
+["oc_sh",170,1353,310,76,"violet",["shell.create.before ✏️","(改 command / cwd / env / timeout)"]],
+["oc_exec",349,1499,144,53,"slate",["执行工具主体"]],
+["oc_ta",329,1596,287,76,"violet",["tool.execute.after ✏️","(completed 与 error 路径均触发)"]],
+["oc_done",2691,1196,142,53,"blue",["进入空闲态"]],
+["side0",915,1809,1016,76,"slate",["辅助模型调用：session.compaction ✏️ (赋值 result 短路) · session.title ✏️ (赋值 result 短路) ·","session.generate ✏️"]],
+["side1",915,1898,1016,53,"slate",["分支与推送：session.fork 👁 · experimental.push.send ⛔✏️ (可设 skip=true)"]],
+["side2",915,1964,1016,53,"slate",["异步只读总线：ctx.event.subscribe 👁 (Effect.Stream / PubSub，不可阻断或修改触发源)"]],
+["side3",915,2030,1016,76,"slate",["13 域状态变换：agent · command · integration · mcp · model · provider · reference · skill · tool","· vcs · websearch · worktree · experimental.artifact"]]],
+"edges":[
+["oc_boot","oc_tr",[[946,111],[946,155]]],
+["oc_tr","oc_prompt",[[946,231],[946,275]]],
+["oc_mr","oc_ctx",[[946,493],[946,537]]],
+["oc_sdk","oc_http",[[1566,746],[1909,790],[1909,825]],1909,790,91,26,["HTTP 传输"]],
+["oc_sdk","oc_ws",[[1399,755],[1449,790],[1449,825]],1449,790,139,26,["WebSocket 传输"]],
+["oc_http","oc_retry",[[1854,901],[1805,936],[1805,971],[1421,1019]],1805,936,81,26,["步骤失败"]],
+["oc_ws","oc_retry",[[1394,901],[1345,936],[1345,971],[1338,993]],1345,936,81,26,["步骤失败"]],
+["oc_retry","oc_sdk",[[1233,999],[1148,971],[1148,790],[1242,755]],1148,863,110,26,["retry: true"]],
+["oc_tb","oc_perm",[[532,1069],[532,1161]],532,1126,111,26,["放行或重定向"]],
+["oc_perm","oc_sh",[[400,1283],[325,1318],[325,1353]],325,1318,166,26,["放行（若调用 Shell）"]],
+["oc_perm","oc_exec",[[561,1283],[578,1318],[578,1464],[489,1499]],578,1391,136,26,["放行（非 Shell）"]],
+["oc_sh","oc_exec",[[325,1429],[325,1464],[380,1499]]],
+["oc_perm","oc_ta",[[634,1283],[693,1318],[693,1574],[612,1596]],693,1464,125,26,["拒绝（Error）"]],
+["oc_exec","oc_ta",[[421,1552],[421,1574],[440,1596]]],
+["oc_ctx","oc_sdk",[[1132,603],[1345,635],[1345,679]]],
+["oc_http","oc_tb",[[1700,901],[1648,911],[1100,911],[1071,936],[1071,971],[716,1011]],1071,936,111,26,["产生工具调用"]],
+["oc_ws","oc_tb",[[1256,891],[939,915],[939,971],[716,1004]],939,936,111,26,["产生工具调用"]],
+["oc_tb","oc_ctx",[[585,993],[585,635],[760,601]],585,790,121,26,["抛 Tool.Error"]],
+["oc_ta","oc_ctx",[[329,1608],[141,1574],[141,635],[760,589]]],
+["oc_http","oc_idle",[[2053,901],[2186,936],[2186,971],[2336,1001]],2186,936,199,26,["无待处理输入（正常收敛）"]],
+["oc_ws","oc_idle",[[1590,901],[1620,911],[1939,914],[1966,936],[1966,971],[2336,1014]],1966,936,199,26,["无待处理输入（正常收敛）"]],
+["oc_idle","oc_ctx",[[2484,993],[2484,635],[1132,582]],2484,790,287,26,["调用 ctx.session.synthetic 注入续跑"]],
+["oc_prompt","oc_mr",[[946,351],[946,417]]],
+["oc_idle","oc_done",[[2484,1069],[2484,1126],[2691,1197]],2484,1126,52,26,["放行"]],
+["oc_retry","oc_done",[[1327,1069],[1327,1126],[2691,1217]],1327,1126,115,26,["retry: false"]]]},
+{"width":2561,"height":2286,"start":"dsh_sc",
+"groups":[
+["dsh_turn",12,384,2282,1431,"Agent 回合循环（Turn）",30],
+["dsh_tool",64,984,1188,809,"工具九阶段管道（参数先 deepFreeze 不可改写）",184],
+["side",751,1853,1060,421,"压缩、子代理、注册表与宿主服务事件",769]],
+"nodes":[
+["dsh_sc",1025,12,209,76,"slate",["session/created ⛔","(同步抛错回滚)"]],
+["dsh_ac",1011,132,236,76,"slate",["agent/created ⛔","(serial，完成前挂起收件箱)"]],
+["dsh_in",942,252,375,99,"teal",["agent/inbox/inserted 👁","→ agent/inbox/claimed 👁 (或 discarded 👁)","(伴随 agent/status: running 👁)"]],
+["dsh_spa",755,417,401,53,"violet",["system-prompt/assemble ✏️ (waterfall)"]],
+["dsh_ps",1469,514,263,76,"gold",["agent/pre-step ⛔✏️","(waterfall；step/start 之前)"]],
+["dsh_blk",1518,1029,308,53,"slate",["回合记为 blocked（不消耗步骤）"]],
+["dsh_req",1220,660,294,99,"violet",["agent/request ✏️ (已弃用)","→ llm-pi-ai/request-headers ✏️","→ llm/stream ✏️ (waterfall)"]],
+["dsh_as",1706,849,288,76,"teal",["agent/assistant-stream 👁","(start / chunk / end 瞬态帧)"]],
+["dsh_re",1239,849,256,76,"gold",["agent/request-error ✏️","(waterfall)"]],
+["dsh_err",1281,1029,171,53,"teal",["agent/error 👁"]],
+["dsh_ts",1934,1017,328,76,"gold",["agent/turn-stopping ⛔","(serial，监听方通过 agent.steer 续跑)"]],
+["dsh_tpe",760,1017,338,76,"gold",["tools/pre-execute ⛔","(waterfall：allow / deny / cancel / ask)"]],
+["dsh_app",787,1163,296,76,"gold",["approval/request ⛔","(waterfall；无应答器 Fail-Closed)"]],
+["dsh_grd",446,1309,330,76,"gold",["ctx.tools.guard ⛔","(同步单调链：仅能拒绝或弃权，不可绕过)"]],
+["dsh_tex",188,1455,534,76,"violet",["tools/execute ✏️ (waterfall 环绕，融合 signal)","(文件工具触发 fs/write|edit|delete-intent ✏️ 与 fs/observed 👁)"]],
+["dsh_tpost",700,1575,361,76,"violet",["tools/post-execute ⛔✏️","(waterfall，含拒绝/报错；accept 或 block)"]],
+["dsh_tres",453,1695,236,76,"teal",["tools/result 👁","(深冻结终态观测，错误隔离)"]],
+["dsh_idle",2323,1175,226,53,"teal",["agent/status: idle 👁"]],
+["side0",773,1908,1016,76,"slate",["压缩与子代理：compaction/summary-error ✏️ · subagent/start / subagent/end 👁 ·","subagent/provider-added / removed 👁"]],
+["side1",773,1997,1016,76,"slate",["持久化与目录变更：session/event 👁 · tools/change 👁 · tools/ptc-dispatch-log ✏️ ·","system-prompt/change 👁 · llm/adapters|models-updated 👁 · permission-presets/catalog-changed 👁"]],
+["side2",773,2086,1016,99,"slate",["工作区与 Web 宿主：working-directory/access ✏️ · workspace/session-activity ✏️ ·","workspace/session-stop / archived / unarchiving · webserver/authorize ⛔ · webserver/request /","upgrade ✏️ · webserver/entry-url / index-inject 👁 · agent-loop/config-start-failed 👁"]],
+["side3",773,2198,1016,53,"slate",["销毁与刷盘：agent/disposed 👁 → session/disposed 👁 · session/flush"]]],
+"edges":[
+["dsh_sc","dsh_ac",[[1129,88],[1129,132]]],
+["dsh_ac","dsh_in",[[1129,208],[1129,252]]],
+["dsh_spa","dsh_ps",[[1156,459],[1601,492],[1601,514]]],
+["dsh_ps","dsh_blk",[[1638,590],[1672,625],[1672,1029]],1672,804,128,26,["kind: 'reject'"]],
+["dsh_ps","dsh_req",[[1479,590],[1367,625],[1367,660]],1367,625,197,26,["kind: 'enter' (可改消息)"]],
+["dsh_req","dsh_as",[[1514,738],[1850,804],[1850,849]]],
+["dsh_req","dsh_re",[[1417,759],[1462,804],[1410,849]],1462,804,115,26,["模型/流式失败"]],
+["dsh_re","dsh_req",[[1239,869],[775,804],[1220,733]],775,804,224,46,["kind: 'retry'","(步内重试，不重跑 pre-step)"]],
+["dsh_re","dsh_err",[[1367,925],[1367,1029]],1367,960,67,26,["未恢复"]],
+["dsh_tpe","dsh_app",[[932,1093],[935,1128],[935,1163]],935,1128,49,26,["ask"]],
+["dsh_tpe","dsh_grd",[[824,1093],[728,1128],[728,1274],[672,1309]],728,1201,58,26,["allow"]],
+["dsh_app","dsh_grd",[[787,1219],[347,1274],[473,1309]],347,1274,119,26,["allowed-once"]],
+["dsh_grd","dsh_tex",[[530,1385],[455,1420],[455,1455]],455,1420,52,26,["放行"]],
+["dsh_tpe","dsh_tpost",[[1024,1093],[1112,1128],[1112,1553],[1027,1575]],1112,1347,120,26,["deny / cancel"]],
+["dsh_app","dsh_tpost",[[935,1239],[935,1553],[915,1575]],935,1420,173,26,["rejected / cancelled"]],
+["dsh_grd","dsh_tpost",[[697,1385],[778,1420],[778,1553],[815,1575]],778,1493,52,26,["拒绝"]],
+["dsh_tex","dsh_tpost",[[455,1531],[455,1553],[700,1588]]],
+["dsh_tpost","dsh_tres",[[881,1651],[881,1673],[689,1710]]],
+["dsh_as","dsh_tpe",[[1760,925],[1510,939],[929,960],[929,1017]],929,960,111,26,["产生工具调用"]],
+["dsh_tres","dsh_spa",[[453,1716],[159,1673],[159,492],[755,456]]],
+["dsh_as","dsh_ts",[[1994,923],[2139,960],[2139,995],[2124,1017]],2139,960,189,26,["无活跃工具且 inbox 为空"]],
+["dsh_in","dsh_spa",[[1009,351],[956,373],[956,417]]],
+["dsh_ts","dsh_in",[[2051,1017],[2024,995],[2024,373],[1317,316]],2024,625,144,26,["收件箱收到 steer"]],
+["dsh_ts","dsh_idle",[[2098,1093],[2098,1128],[2323,1177]],2098,1128,96,26,["收件箱仍空"]],
+["dsh_blk","dsh_idle",[[1672,1082],[1672,1128],[2323,1190]]],
+["dsh_err","dsh_idle",[[1367,1082],[1367,1128],[2323,1193]]]]}
+];
+const $ = s => document.querySelector(s);
+const links = [...document.querySelectorAll('nav a')];
+const scene = $('#scene'), viewport = $('#viewport'), chart = $('#chart');
+const input = $('#search input'), results = $('#results');
+const small = matchMedia('(max-width:820px)'), phone = matchMedia('(max-width:610px)');
+for (const i of document.querySelectorAll('[data-icon]')) {
+  i.outerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#'+i.dataset.icon+'"/></svg>';
+}
+const palette = {
+  blue:   ['#ecf3ff','#91b5fa','#245bcc'],
+  violet: ['#f2eeff','#b9a2f9','#7041cc'],
+  teal:   ['#e7f8f5','#7accbc','#087d70'],
+  gold:   ['#fff5e4','#f0bb68','#ab5a09'],
+  slate:  ['#ffffff','#bac7dc','#31415a']
+};
+function svg(tag,attrs={},parent=scene) {
+  const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for (const [key,value] of Object.entries(attrs)) el.setAttribute(key,value);
+  parent.append(el);
+  return el;
+}
+function box(parent,x,y,width,height,fill,stroke='none',rx=9,sw=1.4) {
+  return svg('rect',{x,y,width,height,fill,stroke,rx,'stroke-width':sw},parent);
+}
+function label(parent,x,y,str,size=16,fill='#273450',weight=400,anchor='middle') {
+  const t=svg('text',{x,y,'font-size':size,fill,'font-weight':weight,'text-anchor':anchor},parent);
+  t.textContent=str;
+  return t;
+}
+function arrow(d,dashed=false) {
+  svg('path',{d,fill:'none',stroke:'#71829d','stroke-width':2,'stroke-linejoin':'round',
+    'stroke-dasharray':dashed?'7 5':'none','marker-end':'url(#arrow)'});
+}
+function item() { return svg('g',{class:'item'}); }
+function tag(x,y,w,h,lines) {
+  const g=item();
+  box(g,x-w/2,y-h/2,w,h,'#fff','#d9e0eb',7,1);
+  lines.forEach((s,i)=>label(g,x,y+5+(i-(lines.length-1)/2)*20,s,14,'#45546d',500));
+  return g;
+}
+
+// Fold the wide main loop around the central context and model stages.
+function overview(data) {
+  const symbols = {
+    S:'M12 8v8m-4-4h8M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0',
+    I:'M5 4h14q2 0 2 2v10q0 2-2 2H9l-6 4V6q0-2 2-2M7 9h10M7 13h6',
+    C:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+    M:'M12 2c.5 7 3 10 10 10-7 1-9 3-10 10-1-7-3-9-10-10 7-1 9-3 10-10ZM20 2v4m-2-2h4',
+    T1:'M3 4h18l-7 9v6l-4 2v-8z',
+    P:$('#shield').getAttribute('d'),
+    T2:'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M7 9l3 3-3 3m6 0h4',
+    T3:'M15 3H6q-2 0-2 2v14q0 2 2 2h12q2 0 2-2V8zM14 3v6h6M8 14l3 3 5-5',
+    G:'M3 12l9-10 9 10-9 10zM9 12l2 2 4-4',
+    K:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M9 9h6v6H9z'
+  };
+  const positions = {
+    S:[0,0,'blue'], I:[386,0,'blue'], C:[386,177,'violet'], M:[386,354,'violet'],
+    T1:[386,531,'teal'], P:[772,354,'gold'], T2:[772,177,'teal'], T3:[772,0,'teal'],
+    G:[0,354,'gold'], K:[0,531,'blue']
+  };
+  if (phone.matches) {
+    // Keep the main path readable at phone width, with separate return lanes.
+    const order=['S','I','C','M','T1','P','T2','T3','G','K'];
+    order.forEach((id,i)=>{
+      positions[id][0]=34;
+      positions[id][1]=154*i;
+      if (i && id!=='G') arrow('M188 '+(154*i-42)+'v38');
+    });
+    arrow('M34 518H14Q2 518 2 530V1276Q2 1288 14 1288H30');
+    arrow('M342 1128H350Q365 1128 365 1113V398Q365 383 350 383H346');
+    arrow('M342 1288H381Q396 1288 396 1273V356Q396 341 381 341H346');
+    tag(396,805,130,26,['阻断 / 注入续跑']).setAttribute('transform','rotate(-90 396 805)');
+    tag(188,1359,92,24,['放行收敛']);
+  } else {
+    [
+      'M308 56H382', 'M540 112V173', 'M540 289V350', 'M540 466V527',
+      'M694 587H911Q926 587 926 572V470', 'M926 354V293', 'M926 177V116',
+      'M772 56H747Q733 56 733 70V219Q733 233 719 233H698',
+      'M386 410H312', 'M154 354V247Q154 233 168 233H382', 'M154 466V527'
+    ].forEach(d=>arrow(d));
+    tag(269,233,133,30,['阻断 / 注入续跑']);
+    tag(154,498,86,28,['放行收敛']);
+  }
+  for (const [id,[x,y,color]] of Object.entries(positions)) {
+    const [bg,border,ink]=palette[color], [title,...lines]=data[id];
+    box(scene,x,y+3,308,112,'#22396b0b','none',14);
+    const g=item();
+    box(g,x,y,308,112,bg,border,14,1.6);
+    const titleWidth=title.replaceAll(' / ','　').length*19;
+    const start=x+154-(titleWidth+32)/2;
+    svg('path',{d:symbols[id],transform:'translate('+start+' '+(y+18)+') scale(.92)',
+      stroke:ink,fill:'none','stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'},g);
+    label(g,start+31,y+36,title,19,ink,650,'start');
+    lines.forEach((line,i)=>label(g,x+154,y+76+(i-(lines.length-1)/2)*23,line,15,'#334460'));
+  }
+  return phone.matches ? [411,1498] : [1080,643];
+}
+
+function project(data) {
+  for (const [id,x,y,w,h,title,lx] of data.groups) {
+    const g=svg('g');
+    box(g,x,y,w,h,'#f5f8feeb','#b8c8e4',17,1.5).setAttribute('stroke-dasharray','8 5');
+    const heading=item();
+    const rect=box(heading,lx-5,y+3,0,24,'transparent');
+    const text=label(heading,lx,y+21,title,15,'#50648c',600,'start');
+    rect.setAttribute('width',text.getComputedTextLength()+10);
+  }
+  for (const [from,to,points] of data.edges) arrow('M'+points.join(' L'));
+  for (const [from,to,points,...caption] of data.edges) if (caption.length) tag(...caption);
+  for (const [id,x,y,w,h,color,lines] of data.nodes) {
+    const g=item(), [bg,border,ink]=palette[color];
+    box(g,x,y,w,h,bg,border,11);
+    lines.forEach((s,i)=>label(g,x+w/2,y+32+i*23,s,i?15:17,i?'#384967':ink,i?400:600));
+  }
+  return [data.width,data.height];
+}
+
+// Lay out lifelines and nested alternatives in chronological order.
+function sequence(lines) {
+  const actors={}, stack=[];
+  const back=svg('g'), lifelines=svg('g');
+  const width=1530, mid=width/2;
+  let y=85, number=0, numbered=false;
+  function wrap(s,max) {
+    const rows=[''], measure=label(scene,0,0,'',16);
+    for (const part of s.match(/[a-zA-Z0-9_/.:-]+|./gu)) {
+      measure.textContent=rows.at(-1)+part;
+      if (measure.getComputedTextLength()>max && part.trim() && !/[)，。；）]/.test(part)) rows.push('');
+      rows[rows.length-1]+=part;
+    }
+    measure.remove();
+    return rows;
+  }
+  function note(cx,text,max,color) {
+    const lines=wrap(text,max-36), h=lines.length*23+18, g=item();
+    box(g,cx-max/2,y,max,h,...palette[color].slice(0,2));
+    lines.forEach((line,i)=>label(g,cx,y+26+i*23,line,16,palette[color][2],500));
+    y+=h+16;
+  }
+  for (const line of lines) {
+    const [kind,key]=line.split(' ');
+    if (kind==='participant') {
+      actors[key]={x:165+300*Object.keys(actors).length,name:line.split(' as ')[1]};
+    } else if (kind==='autonumber') numbered=true;
+    else if (['rect','alt','opt','loop'].includes(kind)) {
+      const x=6+stack.length*15;
+      const frame=box(back,x,y,width-2*x,0,kind==='rect'?'#f1f5fe':'#ffffff70','#b3c2dc',10);
+      stack.push(frame);
+      y+=12;
+      if (kind!=='rect') note(mid,kind+'    '+line.slice(kind.length+1),width-2*x-26,'violet');
+    } else if (kind==='else') {
+      note(mid,line,width-2*stack.at(-1).getAttribute('x')-26,'slate');
+    } else if (kind==='end') {
+      const frame=stack.pop();
+      frame.setAttribute('height',y-frame.getAttribute('y'));
+      y+=16;
+    } else if (kind==='Note') {
+      const [,where,a,b,text]=line.match(/^Note (over|right of) (\w)(?:,(\w))?: (.*)$/);
+      const x=actors[a].x;
+      if (b) note((x+actors[b].x)/2,text,actors[b].x-x+110,'blue');
+      else note(x+325,text,610,'gold');
+    } else {
+      const [,a,style,b,text]=line.match(/^(\w)(--?>>)(\w): (.*)$/);
+      const x=actors[a].x, end=actors[b].x, self=x===end;
+      const cx=self?x+(x>mid?-232:232):(x+end)/2;
+      const rows=wrap((numbered?++number+'.  ':'')+text,self?418:Math.abs(end-x)-32);
+      const g=item(), h=rows.length*22+8;
+      box(g,cx-(self?222:Math.abs(end-x)/2-5),y,self?444:Math.abs(end-x)-10,h,'#fff');
+      rows.forEach((s,i)=>label(g,cx,y+21+i*22,s));
+      y+=h+3;
+      arrow('M'+x+' '+y+(self?'h'+(x>mid?-75:75)+'v19H'+x:'H'+end),style==='-->>');
+      y+=self?41:24;
+    }
+  }
+  for (const {x,name} of Object.values(actors)) {
+    svg('path',{d:'M'+x+' 40V'+y,stroke:'#a0afcd','stroke-width':1.5,'stroke-dasharray':'6 6'},lifelines);
+    for (const top of [0,y]) {
+      const g=item();
+      box(g,x-138,top,276,56,...palette.blue.slice(0,2));
+      label(g,x,top+34,name,17,palette.blue[2],600);
+    }
+  }
+  return [width,y+56];
+}
+
+$('#mapButton').setAttribute('aria-pressed',!phone.matches);
+let index, width, height, scale, left, topY, mode;
+const W=()=>viewport.clientWidth, H=()=>viewport.clientHeight;
+const clamp=(n,min,max)=>Math.min(max,Math.max(n,min));
+const bounds=()=>[W()/2,(H()+(index>=3?56:0)-66)/2];
+const fitScale=()=>Math.min((W()-(phone.matches?28:92))/width,
+    (H()-(index>=3?165:122))/height,1.65);
+const positions=new Map();
+const pointers=new Map();
+
+function paint() {
+  // Keep some of the diagram in reach, even after a long drag.
+  const dx=Math.min(W()*.32,width*scale*.7), dy=Math.min(H()*.3,height*scale*.7);
+  left=clamp(left,dx-width*scale,W()-dx);
+  topY=clamp(topY,dy-height*scale,H()-dy);
+  chart.setAttribute('viewBox',[-left/scale,-topY/scale,W()/scale,H()/scale].join(' '));
+  $('#percent').textContent=Math.round(scale*100)+'%';
+  const x=Math.max(0,-left/scale), y=Math.max(0,-topY/scale);
+  const rect={x,y,width:Math.min(width,(W()-left)/scale)-x,height:Math.min(height,(H()-topY)/scale)-y};
+  for (const [name,value] of Object.entries(rect)) $('#locator').setAttribute(name,value);
+  $('#map').hidden=$('#mapButton').getAttribute('aria-pressed')!=='true';
+}
+function center(x,y,z) {
+  scale=z;
+  const [cx,cy]=bounds();
+  left=cx-x*z;
+  topY=cy-y*z;
+  paint();
+}
+function fit() {
+  mode='fit';
+  center(width/2,height/2,Math.max(.03,fitScale()));
+}
+function initial() {
+  if (!index && !phone.matches) return fit();
+  if (!index) {
+    mode='start';
+    scale=(W()-20)/width;
+    left=10;
+    topY=24;
+    paint();
+    return;
+  }
+  mode='start';
+  const data=diagrams[index];
+  const start=data.nodes?.find(n=>n[0]===data.start);
+  scale=Math.max(fitScale(),Math.min(1,Math.max(phone.matches ? .81 : index<3 ? .69 : .86,(W()-60)/width)));
+  const x=start ? start[1]+start[3]/2 : Math.min(width/2,(W()/2-16)/scale);
+  left=clamp(W()/2-x*scale,Math.min(25,W()-width*scale-25),Math.max(25,(W()-width*scale)/2));
+  topY=start?78-start[2]*scale:25;
+  paint();
+}
+function zoom(z,x=bounds()[0],y=bounds()[1],moveX=0,moveY=0) {
+  mode='manual';
+  z=clamp(z,Math.max(.03,Math.min(fitScale(),.2)),5);
+  left=x-(x-left)*z/scale+moveX;
+  topY=y-(y-topY)*z/scale+moveY;
+  scale=z;
+  paint();
+}
+
+function toggleSidebar(open) {
+  const mobile=small.matches;
+  const visible=open??!$('aside').offsetWidth;
+  document.body.classList.toggle(mobile?'open':'closed',mobile?visible:!visible);
+  $('main').inert=mobile && visible;
+  $('#sidebar').setAttribute('aria-expanded',visible);
+  if (mobile) (visible?links[index]:$('#sidebar')).focus();
+}
+function show() {
+  if (index!==undefined) positions.set(index,{mode,x:(W()/2-left)/scale,y:(H()/2-topY)/scale,scale});
+  index=Math.max(0,links.findIndex(a=>a.hash===location.hash));
+  links.forEach((a,i)=>i===index?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  const title=links[index].textContent.trim()+(index>=3?' 事件触发时机':'');
+  $('h1').textContent=title;
+  document.title=title+' | Agent Hooks';
+  chart.setAttribute('aria-label',title);
+  $('#legend').hidden=index<3;
+  scene.replaceChildren();
+  pointers.clear();
+  [width,height]=(index===0?overview:index<3?sequence:project)(diagrams[index]);
+  $('#mini').setAttribute('viewBox',[-18,-18,width+36,height+36].join(' '));
+  clearSearch();
+  const saved=positions.get(index);
+  if (!saved || saved.mode==='start') initial();
+  else if (saved.mode==='fit') fit();
+  else {
+    mode='manual';
+    scale=saved.scale;
+    left=W()/2-saved.x*scale;
+    topY=H()/2-saved.y*scale;
+    paint();
+  }
+}
+$('#sidebar').onclick=()=>toggleSidebar();
+$('#shade').onclick=()=>toggleSidebar(false);
+$('nav').onclick=()=>{ if (small.matches) toggleSidebar(false); };
+small.onchange=()=>toggleSidebar(!small.matches);
+phone.onchange=()=>{
+  $('#mapButton').setAttribute('aria-pressed',!phone.matches);
+  positions.delete(0);
+  if (index===0) { index=undefined; show(); }
+  else { clearSearch(); paint(); }
+};
+window.addEventListener('hashchange',show);
+$('#out').onclick=()=>zoom(scale/1.25);
+$('#in').onclick=()=>zoom(scale*1.25);
+$('#percent').onclick=()=>zoom(1);
+$('#fitAll').onclick=fit;
+$('#mapButton').onclick=e=>{
+  const btn=e.currentTarget;
+  btn.setAttribute('aria-pressed',btn.getAttribute('aria-pressed')!=='true');
+  paint();
+};
+function locate(e) {
+  const p=new DOMPoint(e.clientX,e.clientY).matrixTransform($('#mini').getScreenCTM().inverse());
+  mode='manual';
+  center(clamp(p.x,0,width),clamp(p.y,0,height),scale);
+}
+$('#map').onpointerdown=e=>{ e.currentTarget.setPointerCapture(e.pointerId); locate(e); };
+$('#map').onpointermove=e=>{ if(e.currentTarget.hasPointerCapture(e.pointerId)) locate(e); };
+
+function point(e) {
+  const rect=viewport.getBoundingClientRect();
+  return [e.clientX-rect.left,e.clientY-rect.top];
+}
+function gesture() {
+  const [[x,y],[a,b]=[x,y]]=[...pointers.values()];
+  return [(x+a)/2,(y+b)/2,Math.hypot(x-a,y-b)||1];
+}
+viewport.onpointerdown=e=>{
+  if (e.button!==0 || pointers.size>=2) return;
+  viewport.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId,point(e));
+  viewport.focus({preventScroll:true});
+};
+viewport.onpointermove=e=>{
+  if (!pointers.has(e.pointerId)) return;
+  const [x,y,d]=gesture();
+  pointers.set(e.pointerId,point(e));
+  const [a,b,r]=gesture();
+  zoom(scale*r/d,x,y,a-x,b-y);
+};
+viewport.onlostpointercapture=viewport.onpointercancel=viewport.onpointerup=e=>pointers.delete(e.pointerId);
+viewport.onwheel=e=>{
+  e.preventDefault();
+  zoom(scale*Math.exp(-clamp(e.deltaY*(e.deltaMode?16:1),-140,140)*(e.ctrlKey ? .009 : .002)),...point(e));
+};
+viewport.ondblclick=e=>zoom(scale*1.6,...point(e));
+
+let matches=[], active=0;
+function selectMatch(step) {
+  if (!matches.length) return;
+  matches[active].classList.remove('match');
+  active=(active+step+matches.length)%matches.length;
+  const current=matches[active];
+  current.classList.add('match');
+  $('#results span').textContent=(active+1)+' / '+matches.length;
+  const b=current.getBBox();
+  mode='manual';
+  center(b.x+b.width/2,b.y+b.height/2,Math.min(Math.max(1.18,scale),Math.max(.62,(W()-42)/b.width)));
+}
+function search() {
+  for (const el of matches) el.classList.remove('found','match');
+  const normalize=s=>s.replace(/\s/g,'').toLowerCase();
+  const q=normalize(input.value);
+  results.hidden=!q&&!$('header').classList.contains('finding');
+  $('#search kbd').hidden=!results.hidden;
+  matches=q?[...scene.querySelectorAll('.item')].filter(g=>normalize(g.textContent).includes(q)):[];
+  matches.forEach(g=>g.classList.add('found'));
+  active=0;
+  $('#prev').hidden=$('#next').hidden=matches.length<2;
+  $('#results span').textContent=q?'无匹配':'';
+  selectMatch(0);
+}
+function clearSearch() {
+  $('header').classList.remove('finding');
+  input.value='';
+  input.blur();
+  search();
+}
+function openSearch() {
+  if(phone.matches) $('header').classList.add('finding');
+  input.focus();
+  input.select();
+  search();
+}
+$('#mobileSearch').onclick=openSearch;
+input.oninput=search;
+$('#prev').onclick=()=>selectMatch(-1);
+$('#next').onclick=()=>selectMatch(1);
+$('#clear').onclick=clearSearch;
+
+$('#save').onclick=()=>{
+  const copy=chart.cloneNode(true);
+  copy.querySelectorAll('.found').forEach(n=>n.classList.remove('match','found'));
+  copy.setAttribute('viewBox',[-24,-24,width+48,height+48].join(' '));
+  copy.setAttribute('width',width+48);
+  copy.setAttribute('height',height+48);
+  const url=URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(copy)],{type:'image/svg+xml'}));
+  const a=document.createElement('a');
+  a.href=url;
+  a.download='agent-hooks-'+links[index].hash.slice(1)+'.svg';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),10000);
+};
+$('#fullscreen').hidden=!document.fullscreenEnabled;
+$('#fullscreen').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();
+document.onfullscreenchange=()=>{
+  const full=!!document.fullscreenElement;
+  $('#fullscreen use').setAttribute('href',full?'#shrink':'#expand');
+  $('#fullscreen').title=full?'退出全屏':'全屏查看';
+};
+const guide=$('dialog');
+$('#shortcuts').onclick=()=>guide.showModal();
+$('dialog button').onclick=()=>guide.close();
+guide.onclick=e=>{ if(e.target===guide) guide.close(); };
+document.addEventListener('keydown',e=>{
+  if (guide.open || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (e.key==='Escape') {
+    if(document.body.classList.contains('open')) toggleSidebar(false);
+    else clearSearch();
+    return;
+  }
+  if (e.target===input) {
+    if(e.key==='Enter') selectMatch(e.shiftKey?-1:1);
+    return;
+  }
+  if (document.body.classList.contains('open')) return;
+  const actions={
+    '/':openSearch, '?':()=>guide.showModal(), '0':fit, '1':()=>zoom(1),
+    '+':()=>zoom(scale*1.25), '=':()=>zoom(scale*1.25), '-':()=>zoom(scale/1.25),
+    '[':()=>links[Math.max(0,index-1)].click(), ']':()=>links[Math.min(index+1,links.length-1)].click(),
+    ArrowLeft:()=>zoom(scale,0,0,72,0), ArrowRight:()=>zoom(scale,0,0,-72,0),
+    ArrowUp:()=>zoom(scale,0,0,0,72), ArrowDown:()=>zoom(scale,0,0,0,-72)
+  };
+  if (Object.hasOwn(actions,e.key)) { e.preventDefault(); actions[e.key](); }
+});
+show();
+let lastW=W(),lastH=H();
+new ResizeObserver(()=>{
+  if (mode==='fit') fit();
+  else if(mode==='start') initial();
+  else { left+=(W()-lastW)/2; topY+=(H()-lastH)/2; paint(); }
+  lastW=W(); lastH=H();
+}).observe(viewport);
+</script>
+</body>
+</html>

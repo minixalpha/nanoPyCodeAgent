@@ -73,6 +73,13 @@ The six implementations divide into two families with some shared features.
 
 ### 3.2 Comparison by feature
 
+The “Failure defaults” row describes what happens to the current operation when a hook crashes, times out or otherwise fails to produce a valid result.
+
+- **Fail-Open** lets the operation proceed. Any remaining permission checks still apply.
+- **Fail-Closed** blocks the operation.
+
+For example, if a `PreToolUse` hook times out, a fail-open policy passes the tool call to the next check and a fail-closed policy stops it. If the hook returns `deny`, both policies block the call because the hook explicitly refused it.
+
 | Dimension | Claude Code | Codex | Grok Build | Pi | OpenCode V2 | DeepSeek Harness |
 | --- | --- | --- | --- | --- | --- | --- |
 | Abstraction | Declarations and SDK/session callbacks | Declarations and legacy notify | Declarations, ACP client and Pager | `pi.on` and registries | Runtime hook, State.transform and Bus | Five Cordis modes, monotonic guards and bridges |
