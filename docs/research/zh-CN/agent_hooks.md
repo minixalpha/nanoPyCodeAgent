@@ -1,6 +1,6 @@
 # Code Agent Hook 机制深度调研
 
-> 本文为[英文版](../en/agent_hooks.md)的中文源文件。初次调研于 **2026-12-07**，逐事件用途与官方文档核对更新于 **2026-12-12**。
+> 本文为[英文版](../en/agent_hooks.md)的中文源文件。初次调研于 **2026-12-07**，逐事件用途与官方文档核对更新于 **2026-12-12**。**2026-12-19** 补充 SessionStart 和 SessionEnd 跨项目对比。
 
 ## 1. 调研范围与核验口径
 
@@ -142,7 +142,7 @@ flowchart LR
 | **13. 子代理与任务协作** | `SubagentStart` ✏️ / `SubagentStop` ⛔；`TaskCreated` ⛔ / `TaskCompleted` ⛔ | `SubagentStart` ✏️ / `SubagentStop` ⛔ | `SubagentStart` 👁 / `SubagentStop` ⛔ *(最多续跑 8 次)* | *(由扩展自定义或组合)* | *(子会话共享 `session.*` 通道)* | `subagent/start` 👁 / `subagent/end` 👁 *(作用域继承)* |
 | **14. 上下文压缩** | `PreCompact` ✏️ → `PostCompact` 👁 | `PreCompact` ⛔ → `PostCompact` ⛔ → *(自动压缩后)* `SessionStart(compact)` | `PreCompact` 👁 → `PostCompact` 👁 | `session_before_compact` ⛔✏️ → `session_compact` 👁 / `session_compact_failed` 👁 | `session.compaction` ✏️ *(可赋值 `result` 短路)* | `compaction/summary-error` ✏️ *(压缩失败恢复重试)* |
 | **15. 旁路环境 / 配置 / UI** | `CwdChanged` ✏️、`FileChanged` ✏️、`ConfigChange` ⛔、`InstructionsLoaded` 👁、`WorktreeCreate/Remove` ✏️、`Elicitation*` ⛔✏️、`Notification` 👁 | — *(无文件/目录监听事件)* | `Notification` 👁；Pager 独立通知 Hook | `session_before_tree`/`session_tree`、`model_select`、`thinking_level_select`、`ui_prompt_start/end`、`mcp_servers_change` | `experimental.push.send` ⛔✏️；`ctx.event.subscribe` 👁 *(异步总线)* | `working-directory/access`、`fs/observed`、`tools/change`、`webserver/*`、`workspace/session-stop`、`workspace/session-archived` |
-| **16. 会话销毁** | `SessionEnd` 👁 *(默认 1.5s)* | `SessionEnd` 👁 *(默认 1s，不支持 MCP)* | 补发观测 `Stop(shutdown)` → `SessionEnd` 👁 *(默认 1.5s)* | `session_shutdown` 👁 | 插件 `Scope` 自动释放 | `agent/disposed` 👁 → `session/disposed` 👁；`session/flush` |
+| **16. 会话销毁** | `SessionEnd` 👁 *(默认 1.5s)* | `SessionEnd` 👁 *(默认 1s，不支持 MCP)* | `SessionEnd` 👁 *(默认 1.5s)* → 主会话补发观测 `Stop` | `session_shutdown` 👁 | 插件 `Scope` 自动释放 | `agent/disposed` 👁 → `session/disposed` 👁；`session/flush` |
 
 #### 3.3.3 跨角色交互时序图
 
@@ -293,7 +293,7 @@ sequenceDiagram
 
 ## 4. 各项目 Hook 机制深度剖析
 
-每个条目的**用途**给出在该时点可以解决的具体问题。示例根据事件载荷、处理器返回值和调用方如何使用结果推导，属于可行用法。第 5 节另列已有实现。选择时先看副作用是否已经发生，再看调用方会不会等待并采纳返回值。例如，阻止写入要赶在工具执行前，检查落盘内容要等工具成功，验收整批改动则要等代理准备停止。
+每个条目的**用途**给出在该时点可以解决的具体问题。示例根据事件载荷、处理器返回值和调用方如何使用结果推导，属于可行用法。第 6 节另列已有实现。选择时先看副作用是否已经发生，再看调用方会不会等待并采纳返回值。例如，阻止写入要赶在工具执行前，检查落盘内容要等工具成功，验收整批改动则要等代理准备停止。
 
 | 项目 | 官方资料与关键源码 | 选点时要注意的区别 |
 | --- | --- | --- |
@@ -620,10 +620,10 @@ flowchart TD
     end
 
     gb_ups -- "放行" --> gb_llm
-    gb_stop -- "放行 / continue: false" --> gb_end_prep["会话销毁：合入未完成 SessionStart<br/>→ 补发观测 Stop(shutdown/channel_closed)"]
+    gb_stop -- "放行 / continue: false" --> gb_end_prep["会话关闭时等待未完成的 SessionStart<br/>→ SessionEnd 👁（默认 1.5s，上限 60s）"]
     gb_sf --> gb_end_prep
     gb_sc --> gb_end_prep
-    gb_end_prep --> gb_se(["SessionEnd 👁<br/>(默认 1.5s，上限 60s)"])
+    gb_end_prep --> gb_se(["主会话补发 Stop 👁<br/>(shutdown / channel_closed)"])
 
     subgraph gb_side ["旁路 / 按需事件（非主干固定顺序）"]
         direction TB
@@ -637,7 +637,7 @@ flowchart TD
 定义于 [xai-grok-hooks/src/event.rs](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-hooks/src/event.rs)，除 `UserPromptSubmit` 与 `Stop` 忽略 Matcher 外，其余 13 个事件均支持 Matcher：
 
 - **会话与输入（3）**
-  - `SessionStart`（匹配 `source`，如 `startup` / `resume`）：主会话启动时在独立 `spawn_local` 后台任务中触发（不阻塞 `session/new`，子代理不触发）；`Observe` 门型，仅用于审计/初始化副作用（可展示 `systemMessage`）。
+  - `SessionStart`（匹配 `source`，历史为空时用 `new`，否则用 `load`）：主会话启动时在独立 `spawn_local` 后台任务中触发（不阻塞 `session/new`，子代理不触发）；`Observe` 门型，仅用于审计/初始化副作用（可展示 `systemMessage`）。
     **用途**　异步记录会话起点和工作目录。首轮不会等它完成，因此不能依赖它先准备好运行环境。
   - `UserPromptSubmit`（忽略 Matcher；兼容别名 `beforeSubmitPrompt`）：用户提示词提交时触发（`ModelAuthoredUntrusted` 跳过）；**仅对人类主会话输入生效阻断**（`decision: "block"` 或 Exit 2 拒绝且不入历史、暂停排队输入），合成唤醒回合与子代理仅观测，不消费 `additionalContext`。
     **用途**　在人类输入写入历史前拦截误贴内容，向提交者解释原因。合成唤醒不能依靠这里阻断。
@@ -1167,7 +1167,154 @@ flowchart TD
 
 ---
 
-## 5. 用 Hook 可以实现什么？（八大场景与仓库实证）
+## 5. Hook 事件总结
+
+### 5.1 SessionStart
+
+`SessionStart` 让扩展在会话建立或上下文重建时准备状态。选择这个事件时，先确认两个问题。**哪些操作会再次触发它？下一次模型请求会等它完成并使用返回值吗？** 例如，记录启动日志可以放到后台，补回压缩丢失的约束则必须赶在模型继续推理之前。
+
+#### 各 Agent 的触发时机
+
+| 触发场景 | Claude Code | Codex | Grok Build | Pi | OpenCode V2 | DeepSeek Harness |
+| --- | --- | --- | --- | --- | --- | --- |
+| 启动新会话 | `startup` | `startup` | `new` | `startup` | `session.created` | `startup` |
+| 运行中新建会话¹ | `clear` | `clear` | `new` | `new` | `session.created` | `startup` |
+| 恢复历史会话 | `resume` | `resume` | `load` | `resume` | — | `resume` |
+| 清空上下文 | `clear` | `clear` | — | — | — | — |
+| 手动压缩后 | `compact` | `compact` | — | `session_compact` | — | — |
+| 自动压缩后 | `compact` | `compact` | — | `session_compact` | — | — |
+| 分叉会话 | `fork`² | `fork` | — | `fork` | `session.fork` | — |
+| 重载扩展 | — | — | — | `reload` | — | — |
+
+¹ Claude Code 和 Codex 此处指通过清空当前上下文开始新对话。Pi 区分进程启动和运行中执行 `/new`。
+
+² Claude Code 在线文档已列出 `fork`，本地快照尚未包含这个值。
+
+表中列出 `SessionStart` 的 `source` 或 Pi 的 `reason`。Pi 的 `session_compact` 和 OpenCode V2 的 `session.created`、`session.fork` 是独立事件。DeepSeek Harness 列采用兼容插件的映射。**—** 表示未发现该时点的对应触发路径。例如，OpenCode V2 的 `session.compaction` 在压缩请求发出前运行，不能用来在压缩成功后恢复上下文。
+
+#### 六个项目的触发时机与能力
+
+| 项目 | 触发时机与匹配值 | 调用方如何处理结果 |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/hooks#sessionstart) | 新建 `startup`、恢复 `resume`、清空后 `clear`、手动或自动压缩后 `compact`。在线文档另列分叉 `fork`，[本地快照](../../../references/claude-code/src/utils/sessionStart.ts#L35-L43)仅有前四种 | 终端启动或清空后，发送首条提示前等待同步 Hook。可用 stdout 或 `additionalContext` 注入上下文，用 `initialUserMessage` 提供初始消息，用 `CLAUDE_ENV_FILE` 设置后续 Shell 环境。快照忽略阻断错误 |
+| [Codex](https://developers.openai.com/codex/hooks/#sessionstart) | 根会话按 `startup`、`resume`、`clear`、`fork` 或 `compact` 排队。首回合在 `UserPromptSubmit` 前处理，压缩成功后在下一次模型请求前处理 | 同步 Hook 的 stdout 或 `additionalContext` 作为开发者上下文。返回 `continue: false` 可中止当前回合。子代理启动另走 `SubagentStart` |
+| [Grok Build](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/agent/mvp_agent/agent_ops.rs#L5075-L5081) | 主会话启动时按历史消息是否为空传入 `new` 或 `load`。随仓指南举例的 `startup`、`resume` 与该调用点不同。子代理跳过 | 后台执行，不阻塞会话创建，不能靠 stdout 注入上下文或阻止首轮。适合记录日志、展示 `systemMessage` |
+| [Pi](https://docs.pi.dev/latest/extensions#session_start) | `session_start` 的 `reason` 区分进程启动 `startup`、重载 `reload`、新建 `new`、切换到已有会话 `resume`、分叉或克隆 `fork`。压缩成功另发 `session_compact` | 扩展可读取当前分支历史并重建状态。要取消切换或分叉，用 `session_before_switch` 或 `session_before_fork`。修改系统提示词用 `before_agent_start` |
+| [OpenCode V2](https://github.com/anomalyco/opencode/blob/75567393ba878a3b82ed60031f98ec49a9c35de0/packages/core/src/session.ts#L322-L414) | 创建时发布 `session.created` 事件，分叉后调用 `session.fork`。两者没有统一的 `SessionStart` 返回协议 | 可订阅创建事件、给分支添加提示。要修改发往模型的系统指令、消息或工具，使用 `session.context` |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/index.ts#L620-L680) | 原生 `session/created` 表示会话创建。实验性兼容插件将 `SessionStart` 映射到 `agent/created`，工厂实际传入 `startup` 或 `resume` | 释放输入队列前串行等待监听器。原生监听器抛错可使创建失败。[兼容插件](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/experimental/hooks-codex/src/index.ts#L191-L201)可用 `agent.inject` 注入上下文，捕获脚本异常并记录警告 |
+
+**同一条用户消息也可能触发多次 `SessionStart`。** 以 Codex 为例，创建会话时先[记录来源](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/session/session.rs#L2359-L2396)，开始处理输入时再[依次执行待处理的 Hook](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/hook_runtime.rs#L143-L211)。如果工具执行后发生自动压缩，模型会在当前回合继续工作。此时若等到下一条用户消息才恢复约束，就会漏掉这次续跑。
+
+```mermaid
+flowchart TD
+    A["新建 / 恢复 / 清空 / 分叉"] --> B["记录来源，等待首条输入"]
+    B --> C["SessionStart（按来源匹配）"]
+    C --> D["UserPromptSubmit"]
+    D --> E["请求模型"]
+    E --> F{"需要调用工具？"}
+    F -- 是 --> G["执行工具"]
+    G --> H{"发生自动压缩？"}
+    H -- 否 --> E
+    H -- 压缩成功 --> I["SessionStart(compact)"]
+    I --> E
+    F -- 否 --> J["回合结束，等待下一条输入"]
+    J --> D
+```
+
+图中只画放行路径。[Codex 生命周期测试](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/tests/suite/hooks.rs#L2357-L2640)还覆盖了手动压缩后下一回合生效、回合内多次自动压缩，以及 Hook 中止后不再请求模型。
+
+#### 可以用来做什么
+
+下表按 Claude Code 和 Codex 的 `source` 给出选择建议。具体能力取决于宿主提供的接口。
+
+| 用途 | 建议匹配的来源 | 实例 |
+| --- | --- | --- |
+| 注入环境信息 | 全部 | 预先收集 Git 分支、未提交改动、工作目录和 Python 版本，省去模型逐项调用工具的开销 |
+| 设置 Shell 环境 | `startup`、`resume`、`fork` | 激活虚拟环境、加载 direnv、调整 `PATH`。第 7.7 节示例 5 演示如何同时设置环境并注入仓库状态 |
+| 加载项目规则 | 全部 | Pi 的 [claude-rules.ts](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/claude-rules.ts#L54-L81) 在启动时扫描规则文件，在 `before_agent_start` 中把规则列表加入系统提示词 |
+| 加载长期记忆 | `startup`、`resume`、`fork` | 读取用户偏好、项目知识和上次任务摘要，按当前项目筛选后注入 |
+| 恢复运行状态 | `resume`、`fork` | Pi 的 [todo.ts](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/todo.ts#L116-L133) 遍历当前分支的工具结果，重建待办列表和下一个编号 |
+| 补回压缩丢失的信息 | `compact` | 从持久化任务记录恢复允许修改的目录、已确认的设计决策和必须运行的测试 |
+| 初始化或隔离资源 | `startup`、`resume`、`fork` | 启动文件监听器、预热缓存。分叉时记录父会话 ID，为新分支分配独立临时目录，避免覆盖父会话的工作文件 |
+| 审计与通知 | 全部 | 记录会话 ID、触发来源、时间、模型和工作目录，区分新建、恢复和压缩，避免将压缩次数计入新会话数 |
+
+#### 对 nanoPyCodeAgent 的设计建议
+
+建议按 `source` 匹配 `startup`、`resume`、`clear`、`compact`、`fork`。新建时先完成基础初始化，恢复或分叉时先载入对应历史，清空或压缩时先建立新上下文。**在状态就绪后触发，确保下一次模型请求能看到同步 Hook 的结果。** 压缩失败时保留原上下文，不触发 `SessionStart(compact)`。
+
+建议将返回值按接收方分开。模型读取 `additionalContext`，用户看到 `systemMessage`，后续 Shell 工具继承宿主保存的会话级 `env`。子进程单独执行 `export` 无法修改父进程环境。处理器应能安全地重复执行，按会话 ID 复用资源，按来源刷新上下文，避免每次压缩都重启监听器或重复追加 `PATH`。
+
+### 5.2 SessionEnd
+
+`SessionEnd` 让扩展在当前会话实例结束时保存状态、释放资源。**判断是否触发，关键在于宿主是否要销毁这个实例。** 一个会话可以经历多次回合结束（`TurnStop`），也可以在用户没有提交过任何消息时就退出。会话结束本身无法说明任务是否成功。
+
+#### 各 Agent 的触发时机
+
+| 触发场景 | Claude Code | Codex | Grok Build | Pi | OpenCode V2 | DeepSeek Harness |
+| --- | --- | --- | --- | --- | --- | --- |
+| 在输入提示符处正常退出 | `prompt_input_exit` | `other` | `shutdown` | `quit` | — | — |
+| 登出 | `logout` | — | — | — | — | — |
+| 清空上下文并开始新对话 | `clear` | — | — | — | — | — |
+| 运行中执行 `/new` | — | — | — | `new` | — | — |
+| 切换到历史会话¹ | `resume` | — | — | `resume` | — | — |
+| 分叉或克隆并替换当前实例 | — | — | — | `fork` | — | — |
+| 重载扩展 | — | — | — | `reload` | — | — |
+| 归档仍打开的会话 | — | `other` | — | — | `session.archived` | — |
+| 删除仍打开的会话 | — | `other` | — | — | `session.deleted` | — |
+| 空闲且无客户端打开满 30 分钟¹ | — | `other` | — | — | — | — |
+| 会话命令通道关闭 | — | — | `channel_closed` | — | — | — |
+| 已通知创建的会话移出 Session Store | — | — | — | — | — | `session/disposed` |
+| 回合结束后继续等待输入 | — | — | — | — | — | — |
+| 手动或自动压缩后 | — | — | — | — | — | — |
+
+¹ Codex 切换会话时不会立即触发 `SessionEnd`。旧会话满足空闲回收条件后才会因超时触发，只有根会话收到该事件。
+
+表中前四列列出 `SessionEnd` 或 Pi 的 `session_shutdown` 的 `reason`。OpenCode V2 和 DeepSeek Harness 列出各自的独立事件。**—** 表示未发现该操作直接触发结束通知的路径。若操作同时导致会话关闭或移出 Session Store，按实际销毁路径判断。
+
+#### 六个项目的触发时机与能力
+
+| 项目 | 触发时机与匹配值 | 调用方如何处理结果 |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/hooks#sessionend) | 按 `reason` 匹配清空 `clear`、交互式切换 `resume`、登出 `logout`、在输入提示符处退出 `prompt_input_exit` 或其他退出 `other`。快照中的 `bypass_permissions_disabled` 已在 v2.1.234 移除 | 默认超时 1.5 秒，丢弃返回的 JSON，无法阻止退出或切换 |
+| [Codex](https://developers.openai.com/codex/hooks/#sessionend) | 仅根会话触发，`reason` 固定为 `other`。正常关闭、归档或删除仍打开的会话时触发。按在线文档，切走后要等会话空闲且没有客户端打开它持续 30 分钟，才会自动回收 | [关闭执行进程和 MCP](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/session/handlers.rs#L556-L591)后尝试将会话记录刷盘，供同步命令读取。默认 1 秒，最长 3 秒，输出无法使会话保持打开 |
+| [Grok Build](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs#L76-L112) | 显式关闭 `shutdown` 或命令通道关闭 `channel_closed`。子会话也触发，携带 `subagentType` | 默认 1.5 秒，仅供观测。主会话在 `SessionEnd` 后补发一次只供观测的 `Stop`，子会话跳过这次 `Stop`。统计正常回合时只计入 `reason=end_turn` 的 `Stop`，见[顺序测试](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/session/acp_session_tests/turn_end_reporting_tests.rs#L578-L614) |
+| [Pi](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/docs/extensions.md#session_shutdown) | 旧扩展实例销毁前收到 `session_shutdown`，按 `reason` 区分退出 `quit`、重载 `reload`、新建 `new`、恢复 `resume`、分叉或克隆 `fork` | [等待清理完成后再销毁旧实例](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/src/core/agent-session-runtime.ts#L186-L196)。如需取消切换或分叉，应在对应的前置事件决定 |
+| [OpenCode V2](https://github.com/anomalyco/opencode/blob/75567393ba878a3b82ed60031f98ec49a9c35de0/packages/plugin/src/promise/session.ts#L193-L225) | 没有统一的 `SessionEnd` Hook。可分别订阅 `session.archived`、`session.deleted`。`experimental.idle` 在会话即将空闲时触发，之后仍可能继续工作 | 插件的 `Scope` 关闭时释放其资源。按会话分配的资源需要区分空闲、归档和删除 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/session/src/index.ts#L53-L83) | 已发出创建通知的会话离开 Session Store 时触发一次 `session/disposed`，包括创建过程中回滚的情况。`agent/disposed` 单独通知 Agent 实例销毁 | 销毁通知隔离监听器错误。持久化另用 `session/flush`，调用方等待所有监听器完成，会话存续期间可多次触发 |
+
+**`SessionStart` 和 `SessionEnd` 并不总是一一对应。** 以 Claude Code 为例，[清空会话](../../../references/claude-code/src/commands/clear/conversation.ts#L69)会结束旧实例，进程继续运行。[上下文压缩](../../../references/claude-code/src/services/compact/compact.ts#L591-L594)保留当前实例，只需恢复上下文，原先启动的文件监听器可以继续使用。
+
+```mermaid
+flowchart TD
+    A["SessionStart(startup)"] --> B["当前会话"]
+    B -- "回合结束，等待输入" --> B
+    B -- "压缩成功" --> C["SessionStart(compact)"]
+    C --> B
+    B -- "/clear" --> D["SessionEnd(clear)"]
+    D --> E["SessionStart(clear)"]
+    E --> F["新会话"]
+    F -- "在输入提示符处退出" --> G["SessionEnd(prompt_input_exit)"]
+```
+
+#### 可以用来做什么
+
+| 用途 | 实例 |
+| --- | --- |
+| 释放会话资源 | 停止监听器、释放锁、删除本实例的临时目录。Pi 的 [Gondolin 扩展](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/gondolin/index.ts#L407-L422) 在会话启动时准备虚拟机，关闭时等待虚拟机退出 |
+| 保存进度与记忆 | 写入未完成事项、已确认的决策和下一步，供下次 `SessionStart(resume)` 读取。需要模型生成摘要或构建索引时，先将任务写入持久化队列 |
+| 审计与统计 | 像 Grok 的 [session-log.sh](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-hooks/examples/hooks/bin/session-log.sh) 一样记录会话 ID、目录和时间，再结合运行期间采集的 Token、费用和工具调用次数生成报告 |
+| 保存工作现场 | 记录 Git diff 或创建快照。Pi 提供了[退出时自动提交的示例](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/auto-commit-on-exit.ts)，启用时应按 `reason` 区分退出和重载 |
+| 通知外部系统 | 通知调度器释放运行槽位，分别上报会话结束原因和任务结果，避免把预算耗尽记作任务成功 |
+
+#### 对 nanoPyCodeAgent 的设计建议
+
+建议按 `reason` 匹配结束原因。交互模式下，`/exit` 或 EOF 触发 `exit`。清空、恢复或分叉时，只有被替换的旧实例触发 `clear`、`resume` 或 `fork`。保留父会话的分叉、压缩、单个回合结束或中断后继续等待输入，都保留当前实例及其资源。Headless 模式下区分正常返回 `completed`、回合耗尽 `max_turns_exhausted`、时间耗尽 `time_budget_exhausted` 和不可恢复错误 `error`。
+
+建议在 `finally` 中统一收尾，先将会话记录刷盘，再触发 `SessionEnd`，最后释放剩余状态。**每个已启动的实例最多触发一次，Hook 只能观测，无法阻止退出或要求模型续跑。** 可将默认超时设为 2 秒，失败或超时只记录警告，保留原退出码。进程被强制终止时可能跳过整个清理流程，关键数据应在运行期间持续保存，清理操作应允许安全重试。
+
+---
+
+## 6. 用 Hook 可以实现什么？（八大场景与仓库实证）
 
 结合六个仓库的内置插件、官方示例与测试固件，Hook 的工程落地可归为八大类：
 
@@ -1184,9 +1331,9 @@ flowchart TD
 
 ---
 
-## 6. 怎么添加 Hook？（六项目实操指南）
+## 7. 怎么添加 Hook？（六项目实操指南）
 
-### 6.1 Claude Code
+### 7.1 Claude Code
 
 **方式 A：Settings JSON（最常用）**
 编辑 `~/.claude/settings.json`（用户级）、`.claude/settings.json`（项目共享）、`.claude/settings.local.json`（本地不入库），或通过 `claude --settings <path>` 传入。编辑保存后由 `changeDetector` 自动热更新快照（除非被 `ConfigChange` 阻断）。
@@ -1250,7 +1397,7 @@ flowchart TD
 
 ---
 
-### 6.2 Codex
+### 7.2 Codex
 
 **步骤 1：确认特性开关**
 `hooks` 默认已开启（`[features] hooks = true`）。
@@ -1322,7 +1469,7 @@ onFailure = "block"
 
 ---
 
-### 6.3 Grok Build
+### 7.3 Grok Build
 
 **步骤 1：选择配置位置**
 - 独立 JSON 文件：全局 `~/.grok/hooks/<name>.json`，或受信任项目 `<git-root>/.grok/hooks/<name>.json`（相对 `command` 路径基于该 JSON 文件所在目录解析）。
@@ -1363,7 +1510,7 @@ JSON 示例（`~/.grok/hooks/guard.json`）：
 
 ---
 
-### 6.4 Pi
+### 7.4 Pi
 
 **步骤 1：编写 TS/JS 扩展模块（无需预编译）**
 
@@ -1392,7 +1539,7 @@ export default function (pi: ExtensionAPI) {
 
 ---
 
-### 6.5 OpenCode V2
+### 7.5 OpenCode V2
 
 **步骤 1：编写插件模块（必须默认导出 `Plugin.define`）**
 
@@ -1445,7 +1592,7 @@ export default Plugin.define({
 
 ---
 
-### 6.6 DeepSeek Harness
+### 7.6 DeepSeek Harness
 
 **方式 A：编写原生 Cordis 插件（完整类型与微内核能力）**
 
@@ -1486,7 +1633,7 @@ export function apply(ctx) {
 
 ---
 
-### 6.7 典型外部 Hook 脚本示例（stdin/stdout 协议实操）
+### 7.7 典型外部 Hook 脚本示例（stdin/stdout 协议实操）
 
 Claude Code、Codex、Grok Build 及 DeepSeek Harness 的外部命令桥接插件都能以子进程执行 `command`。事件载荷通过 `stdin` 传入 JSON，脚本通过 `stdout` 和退出码返回结果。退出码 `0` 表示正常完成，`2` 仅在支持阻断的事件中有阻断效果，其他非零退出码通常默认放行。以下五个示例用于说明协议。简单的正则或文本匹配不能完整解析 Shell 命令或 JSON，不能单独作为安全边界。
 
@@ -1665,7 +1812,7 @@ PY
 
 ---
 
-## 7. 对 `nanoPyCodeAgent` 的架构启示
+## 8. 对 `nanoPyCodeAgent` 的架构启示
 
 结合 `nanoPyCodeAgent` 当前的纯 Python 精简结构（`agent.py`、`permissions.py`、`reviewers.py`、`event_journal.py`、`settings.py`），如果未来为本仓库引入 Hook 机制，上述六项目经验指向一套清晰且克制的分阶段路线：
 

@@ -4,12 +4,31 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent Hooks 图览</title>
+<script>
+const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+const themeKey = 'agent-hooks.theme';
+let chosenTheme;
+try { chosenTheme = localStorage.getItem(themeKey); } catch { /* Storage may be disabled for local files. */ }
+function applyTheme() {
+  document.documentElement.dataset.theme = chosenTheme || (systemTheme.matches ? 'dark' : 'light');
+}
+applyTheme();
+</script>
 <style>
 :root {
+  color-scheme:light;
+  --surface:#fff; --field:#f8f9fc; --hover:#f0f3fa; --canvas:#f8fafe; --dot:#dbe1ed;
+  --control:#47536b; --nav:#354056; --placeholder:#798396; --locator:#4167f5;
   --ink:#192339; --muted:#637089; --line:#e2e6ef; --blue:#3759dc; --tint:#edf2ff;
   --rail:248px; --bar:68px;
   font:14px/1.5 "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  color:var(--ink);
+  color:var(--ink); background:var(--surface);
+}
+:root[data-theme="dark"] {
+  color-scheme:dark;
+  --surface:#192234; --field:#111a2b; --hover:#283650; --canvas:#101725; --dot:#28354a;
+  --ink:#e6edf9; --muted:#abb9d2; --line:#34435b; --blue:#94b6ff; --tint:#263c65;
+  --control:#c1cee3; --nav:#d2dcef; --placeholder:#99abc6; --locator:#82a6ff;
 }
 * { box-sizing:border-box }
 body,h1 { margin:0 }
@@ -17,12 +36,12 @@ body { display:flex; height:100vh; height:100dvh; overflow:hidden }
 button,input,a { color:inherit; font:inherit }
 button,a { display:inline-flex; align-items:center; justify-content:center; gap:10px; cursor:pointer;
   text-decoration:none; background:none; border:none; border-radius:8px; padding:0 }
-button { min-width:36px; height:36px; color:#47536b }
-:where(button,a):hover { background:#f0f3fa; color:var(--blue) }
+button { min-width:36px; height:36px; color:var(--control) }
+:where(button,a):hover { background:var(--hover); color:var(--blue) }
 :focus-visible { outline:3px solid #758dff; outline-offset:1px }
 [hidden] { display:none !important }
 .icon { width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none }
-aside { width:var(--rail); flex:none; display:flex; flex-direction:column; background:white; border-right:1px solid var(--line); z-index:3 }
+aside { width:var(--rail); flex:none; display:flex; flex-direction:column; background:var(--surface); border-right:1px solid var(--line); z-index:3 }
 .brand { display:flex; align-items:center; padding:0 24px; gap:12px; height:var(--bar); flex:none;
   font:700 21px/1 "Segoe UI",Arial,sans-serif; letter-spacing:-.65px }
 .brand svg { width:33px; height:33px }
@@ -30,48 +49,52 @@ nav { flex:1; overflow:auto; padding:8px 14px 18px }
 h2 { font-size:12px; color:var(--muted); margin:19px 13px 11px; font-weight:500 }
 nav h2:not(:first-child) { margin-top:30px }
 aside :is(a,button) { justify-content:flex-start; width:100%; padding:0 13px; height:43px; gap:13px;
-   color:#354056; font-weight:500; margin:3px 0 }
+   color:var(--nav); font-weight:500; margin:3px 0 }
 nav svg { width:20px; height:20px; flex:none }
 nav a[href="#deepseek"] svg { color:#4069e9 }
-nav .icon { color:#67758c }
+[data-theme="dark"] nav a[href="#deepseek"] svg { color:var(--blue) }
+[data-theme="dark"] nav a[href="#pi"] path { stroke:#bf9dff }
+[data-theme="dark"] nav a[href="#opencode"] path:first-child { fill:var(--ink) }
+nav .icon { color:var(--muted) }
 nav a[aria-current] { color:var(--blue); background:var(--tint); font-weight:600 }
 nav a[aria-current] .icon { color:inherit }
 nav a[aria-current]::after { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; margin-left:auto }
 footer { margin:0 15px; padding:12px 0; border-top:1px solid var(--line) }
-footer :is(a,button) { height:36px; font-size:13px; color:#5a6579 }
+footer :is(a,button) { height:36px; font-size:13px; color:var(--muted) }
 footer a svg:last-child,footer kbd { margin-left:auto; width:16px }
-kbd { font-family:inherit; font-size:12px; color:#626f84; background:white;
-  display:inline-grid; place-items:center; border:1px solid #dbe0ec; border-radius:5px; min-width:21px; padding:0 4px }
+kbd { font-family:inherit; font-size:12px; color:var(--muted); background:var(--surface);
+  display:inline-grid; place-items:center; border:1px solid var(--line); border-radius:5px; min-width:21px; padding:0 4px }
 main { min-width:0; flex:1; display:flex; flex-direction:column }
 header { height:var(--bar); flex:none; border-bottom:1px solid var(--line); display:flex;
-  align-items:center; padding:0 22px; gap:10px; background:white; z-index:1 }
+  align-items:center; padding:0 22px; gap:10px; background:var(--surface); z-index:1 }
 .divider { width:1px; height:20px; background:var(--line); margin:0 6px; flex:none }
 h1 { font-size:18px; font-weight:650; letter-spacing:.15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 #search { display:flex; align-items:center; gap:8px; padding:0 10px; height:36px; width:218px;
-  background:#f8f9fc; border:1px solid #e1e5ee; border-radius:9px; color:var(--muted); font-size:13px; margin-left:auto }
+  background:var(--field); border:1px solid var(--line); border-radius:9px; color:var(--muted); font-size:13px; margin-left:auto }
 #search .icon { width:17px }
-#search:focus-within { background:white; border-color:var(--blue); box-shadow:0 0 0 3px var(--tint) }
+#search:focus-within { background:var(--surface); border-color:var(--blue); box-shadow:0 0 0 3px var(--tint) }
 #search input { background:none; min-width:0; flex:1; padding:0; outline:none; border:none; color:var(--ink) }
-#search input::placeholder { color:#798396 }
+#search input::placeholder { color:var(--placeholder) }
 #search button { min-width:20px; height:24px }
 #results { display:flex; gap:3px; align-items:center; white-space:nowrap; font-size:12px }
 #search:has(#results:not([hidden])) { width:290px }
 #canvas { flex:1; min-height:0; position:relative; overflow:hidden; isolation:isolate;
-  background-color:#f8fafe; background-image:radial-gradient(#dbe1ed .85px,transparent 1px); background-size:20px 20px }
+  background-color:var(--canvas); background-image:radial-gradient(var(--dot) .85px,transparent 1px); background-size:20px 20px }
 #viewport { position:absolute; inset:0; cursor:grab; touch-action:none; user-select:none; outline-offset:-4px }
 #viewport:active { cursor:grabbing }
 #chart { width:100%; height:100%; display:block; overflow:visible }
-.panel { background:#fff; border:1px solid #dfe4ed; box-shadow:0 3px 12px #26396c0c,0 1px 2px #2737570a; border-radius:13px }
+.panel { background:var(--surface); border:1px solid var(--line); box-shadow:0 3px 12px #26396c0c,0 1px 2px #2737570a; border-radius:13px }
 #zoom { position:absolute; bottom:24px; left:50%; transform:translateX(-50%); display:flex; align-items:center; padding:5px; gap:2px }
 #percent { width:62px; font-weight:600; font-variant-numeric:tabular-nums; font-size:13px; color:var(--ink) }
 #zoom .icon { width:18px; height:18px }
 #map { position:absolute; right:22px; bottom:23px; padding:6px; touch-action:none; cursor:crosshair; width:154px; height:108px }
 #mini { width:100%; height:100%; display:block }
-#locator { fill:#4167f51a; stroke:#4167f5; stroke-width:1.6; vector-effect:non-scaling-stroke }
-#legend { position:absolute; top:16px; left:18px; display:flex; gap:14px; padding:8px 13px; color:#46546b; font-size:12px }
+#locator { fill:var(--locator); fill-opacity:.12; stroke:var(--locator); stroke-width:1.6; vector-effect:non-scaling-stroke }
+#legend { position:absolute; top:16px; left:18px; display:flex; gap:14px; padding:8px 13px; color:var(--control); font-size:12px }
 #mapButton[aria-pressed=true] { color:var(--blue); background:var(--tint) }
-dialog { border:1px solid var(--line); color:var(--ink); width:min(410px,94vw); border-radius:16px; padding:22px 26px; box-shadow:0 20px 100px #19233925 }
+dialog { background:var(--surface); border:1px solid var(--line); color:var(--ink); width:min(410px,94vw); border-radius:16px; padding:22px 26px; box-shadow:0 20px 100px #19233925 }
 dialog::backdrop,#shade { background:#16295540 }
+[data-theme="dark"] dialog::backdrop,[data-theme="dark"] #shade { background:#050912a6 }
 dialog h2 { display:flex; align-items:center; justify-content:space-between; margin:0 0 14px; color:var(--ink); font-size:18px; font-weight:650 }
 dl { margin:0 }
 dl div { display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--line); padding:10px 0 }
@@ -114,6 +137,8 @@ dd { margin:0; color:var(--muted) }
 <path id="panel" d="M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M9 4v16"/>
 <path id="find" d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6"/>
 <path id="close" d="M6 6l12 12M18 6 6 18"/>
+<path id="moon" d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z"/>
+<path id="sun" d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5M4.2 19.8l1.5-1.5M18.3 5.7l1.5-1.5"/>
 <path id="expand" d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/>
 <path id="shrink" d="M10 4v6H4m16 0h-6V4m0 16v-6h6M4 14h6v6"/>
 <path id="minus" d="M5 12h14"/>
@@ -181,18 +206,42 @@ dd { margin:0; color:var(--muted) }
     <button id="save" title="下载当前图为 SVG"><i data-icon="download"></i></button>
     <span class="divider"></span>
     <button id="fullscreen" title="全屏查看"><i data-icon="expand"></i></button>
+    <button id="theme"><i data-icon="moon"></i></button>
   </header>
   <section id="canvas">
     <div id="viewport" tabindex="0" aria-label="图表画布，滚轮缩放，拖动平移，按 0 查看全图">
       <svg id="chart" xmlns="http://www.w3.org/2000/svg" role="img">
         <style>
+          /* The SVG keeps its own palette when downloaded. */
+          :root {
+            --node-blue:#ecf3ff; --border-blue:#91b5fa; --text-blue:#245bcc;
+            --node-violet:#f2eeff; --border-violet:#b9a2f9; --text-violet:#7041cc;
+            --node-teal:#e7f8f5; --border-teal:#7accbc; --text-teal:#087d70;
+            --node-gold:#fff5e4; --border-gold:#f0bb68; --text-gold:#ab5a09;
+            --node-slate:#fff; --border-slate:#bac7dc; --text-slate:#31415a;
+            --edge:#71829d; --caption:#45546d; --detail:#334460; --message:#273450;
+            --group:#f5f8feeb; --group-line:#b8c8e4; --heading:#50648c; --lifeline:#a0afcd;
+            --frame:#f1f5fe; --nested:#ffffff70; --shadow:#22396b0b;
+            --found:#fff2bf; --match:#ffe090; --highlight:#e17709;
+          }
+          :root[data-theme="dark"] {
+            --node-blue:#1b3153; --border-blue:#557fc2; --text-blue:#a7caff;
+            --node-violet:#30274b; --border-violet:#876bc0; --text-violet:#d0b7ff;
+            --node-teal:#133b3c; --border-teal:#409a90; --text-teal:#83e3cf;
+            --node-gold:#402f1d; --border-gold:#b48447; --text-gold:#ffca80;
+            --node-slate:#202d43; --border-slate:#5d7396; --text-slate:#deebff;
+            --edge:#94a8c9; --caption:#ccdaee; --detail:#d4dff1; --message:#e0eaff;
+            --group:#172337eb; --group-line:#506787; --heading:#b7c9eb; --lifeline:#697fa1;
+            --frame:#162338; --nested:#293a554d; --shadow:#050a1440;
+            --found:#463720; --match:#604116; --highlight:#ffbf54;
+          }
           text { font-family:"Segoe UI",Arial,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif }
-          .found rect { stroke:#eb9319; stroke-width:3; fill:#fff2bf }
-          .match rect { stroke:#e17709; stroke-width:4; fill:#ffe090 }
+          .found rect { stroke:var(--highlight); stroke-width:3; fill:var(--found) }
+          .match rect { stroke:var(--highlight); stroke-width:4; fill:var(--match) }
         </style>
         <defs>
           <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M1 1 9 5 1 9" stroke="#71829d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            <path d="M1 1 9 5 1 9" stroke="var(--edge)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
           </marker>
         </defs>
         <g id="scene"></g>
@@ -502,8 +551,8 @@ const diagrams = [
 ["gb_exec",1267,726,142,53,"slate",["执行工具"]],
 ["gb_post",1242,880,300,76,"violet",["PostToolUse ⛔✏️","(updatedToolOutput 仅改模型视图)"]],
 ["gb_postf",1580,880,245,76,"violet",["PostToolUseFailure ✏️","(仅递送 additionalContext)"]],
-["gb_end_prep",2839,568,374,76,"slate",["会话销毁：合入未完成 SessionStart","→ 补发观测 Stop(shutdown/channel_closed)"]],
-["gb_se",2927,714,197,76,"blue",["SessionEnd 👁","(默认 1.5s，上限 60s)"]],
+["gb_end_prep",2839,568,374,76,"slate",["会话关闭时等待未完成的 SessionStart","→ SessionEnd 👁（默认 1.5s，上限 60s）"]],
+["gb_se",2896,714,260,76,"blue",["主会话补发 Stop 👁","(shutdown / channel_closed)"]],
 ["side0",1105,1093,1016,53,"slate",["压缩：PreCompact 👁 → PostCompact 👁 (manual / auto)"]],
 ["side1",1105,1159,1016,53,"slate",["子代理：SubagentStart 👁 → (子代理独立循环) → SubagentStop ⛔ (同样受 8 次续跑上限)"]],
 ["side2",1105,1225,1016,53,"slate",["通知：Notification 👁 (permission_prompt / agent_error / idle_prompt) · Pager 独立通知 Hook"]]],
@@ -716,13 +765,29 @@ const small = matchMedia('(max-width:820px)'), phone = matchMedia('(max-width:61
 for (const i of document.querySelectorAll('[data-icon]')) {
   i.outerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#'+i.dataset.icon+'"/></svg>';
 }
-const palette = {
-  blue:   ['#ecf3ff','#91b5fa','#245bcc'],
-  violet: ['#f2eeff','#b9a2f9','#7041cc'],
-  teal:   ['#e7f8f5','#7accbc','#087d70'],
-  gold:   ['#fff5e4','#f0bb68','#ab5a09'],
-  slate:  ['#ffffff','#bac7dc','#31415a']
+const themeButton = $('#theme');
+function updateThemeButton() {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  themeButton.title = dark ? '切换到浅色模式' : '切换到暗色模式';
+  themeButton.setAttribute('aria-label', themeButton.title);
+  themeButton.querySelector('use').setAttribute('href', dark ? '#sun' : '#moon');
+}
+updateThemeButton();
+systemTheme.onchange = () => {
+  if (chosenTheme) return;
+  applyTheme();
+  updateThemeButton();
 };
+themeButton.onclick = () => {
+  chosenTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  applyTheme();
+  updateThemeButton();
+  try { localStorage.setItem(themeKey, chosenTheme); } catch { /* Keep the selection for this page. */ }
+};
+
+function nodeColors(color) {
+  return ['var(--node-'+color+')','var(--border-'+color+')','var(--text-'+color+')'];
+}
 function svg(tag,attrs={},parent=scene) {
   const el=document.createElementNS('http://www.w3.org/2000/svg',tag);
   for (const [key,value] of Object.entries(attrs)) el.setAttribute(key,value);
@@ -732,20 +797,20 @@ function svg(tag,attrs={},parent=scene) {
 function box(parent,x,y,width,height,fill,stroke='none',rx=9,sw=1.4) {
   return svg('rect',{x,y,width,height,fill,stroke,rx,'stroke-width':sw},parent);
 }
-function label(parent,x,y,str,size=16,fill='#273450',weight=400,anchor='middle') {
+function label(parent,x,y,str,size=16,fill='var(--message)',weight=400,anchor='middle') {
   const t=svg('text',{x,y,'font-size':size,fill,'font-weight':weight,'text-anchor':anchor},parent);
   t.textContent=str;
   return t;
 }
 function arrow(d,dashed=false) {
-  svg('path',{d,fill:'none',stroke:'#71829d','stroke-width':2,'stroke-linejoin':'round',
+  svg('path',{d,fill:'none',stroke:'var(--edge)','stroke-width':2,'stroke-linejoin':'round',
     'stroke-dasharray':dashed?'7 5':'none','marker-end':'url(#arrow)'});
 }
 function item() { return svg('g',{class:'item'}); }
 function tag(x,y,w,h,lines) {
   const g=item();
-  box(g,x-w/2,y-h/2,w,h,'#fff','#d9e0eb',7,1);
-  lines.forEach((s,i)=>label(g,x,y+5+(i-(lines.length-1)/2)*20,s,14,'#45546d',500));
+  box(g,x-w/2,y-h/2,w,h,'var(--node-slate)','var(--group-line)',7,1);
+  lines.forEach((s,i)=>label(g,x,y+5+(i-(lines.length-1)/2)*20,s,14,'var(--caption)',500));
   return g;
 }
 
@@ -792,8 +857,8 @@ function overview(data) {
     tag(154,498,86,28,['放行收敛']);
   }
   for (const [id,[x,y,color]] of Object.entries(positions)) {
-    const [bg,border,ink]=palette[color], [title,...lines]=data[id];
-    box(scene,x,y+3,308,112,'#22396b0b','none',14);
+    const [bg,border,ink]=nodeColors(color), [title,...lines]=data[id];
+    box(scene,x,y+3,308,112,'var(--shadow)','none',14);
     const g=item();
     box(g,x,y,308,112,bg,border,14,1.6);
     const titleWidth=title.replaceAll(' / ','　').length*19;
@@ -801,7 +866,7 @@ function overview(data) {
     svg('path',{d:symbols[id],transform:'translate('+start+' '+(y+18)+') scale(.92)',
       stroke:ink,fill:'none','stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'},g);
     label(g,start+31,y+36,title,19,ink,650,'start');
-    lines.forEach((line,i)=>label(g,x+154,y+76+(i-(lines.length-1)/2)*23,line,15,'#334460'));
+    lines.forEach((line,i)=>label(g,x+154,y+76+(i-(lines.length-1)/2)*23,line,15,'var(--detail)'));
   }
   return phone.matches ? [411,1498] : [1080,643];
 }
@@ -809,18 +874,18 @@ function overview(data) {
 function project(data) {
   for (const [id,x,y,w,h,title,lx] of data.groups) {
     const g=svg('g');
-    box(g,x,y,w,h,'#f5f8feeb','#b8c8e4',17,1.5).setAttribute('stroke-dasharray','8 5');
+    box(g,x,y,w,h,'var(--group)','var(--group-line)',17,1.5).setAttribute('stroke-dasharray','8 5');
     const heading=item();
     const rect=box(heading,lx-5,y+3,0,24,'transparent');
-    const text=label(heading,lx,y+21,title,15,'#50648c',600,'start');
+    const text=label(heading,lx,y+21,title,15,'var(--heading)',600,'start');
     rect.setAttribute('width',text.getComputedTextLength()+10);
   }
   for (const [from,to,points] of data.edges) arrow('M'+points.join(' L'));
   for (const [from,to,points,...caption] of data.edges) if (caption.length) tag(...caption);
   for (const [id,x,y,w,h,color,lines] of data.nodes) {
-    const g=item(), [bg,border,ink]=palette[color];
+    const g=item(), [bg,border,ink]=nodeColors(color);
     box(g,x,y,w,h,bg,border,11);
-    lines.forEach((s,i)=>label(g,x+w/2,y+32+i*23,s,i?15:17,i?'#384967':ink,i?400:600));
+    lines.forEach((s,i)=>label(g,x+w/2,y+32+i*23,s,i?15:17,i?'var(--detail)':ink,i?400:600));
   }
   return [data.width,data.height];
 }
@@ -843,8 +908,9 @@ function sequence(lines) {
   }
   function note(cx,text,max,color) {
     const lines=wrap(text,max-36), h=lines.length*23+18, g=item();
-    box(g,cx-max/2,y,max,h,...palette[color].slice(0,2));
-    lines.forEach((line,i)=>label(g,cx,y+26+i*23,line,16,palette[color][2],500));
+    const [bg,border,ink]=nodeColors(color);
+    box(g,cx-max/2,y,max,h,bg,border);
+    lines.forEach((line,i)=>label(g,cx,y+26+i*23,line,16,ink,500));
     y+=h+16;
   }
   for (const line of lines) {
@@ -854,7 +920,7 @@ function sequence(lines) {
     } else if (kind==='autonumber') numbered=true;
     else if (['rect','alt','opt','loop'].includes(kind)) {
       const x=6+stack.length*15;
-      const frame=box(back,x,y,width-2*x,0,kind==='rect'?'#f1f5fe':'#ffffff70','#b3c2dc',10);
+      const frame=box(back,x,y,width-2*x,0,kind==='rect'?'var(--frame)':'var(--nested)','var(--group-line)',10);
       stack.push(frame);
       y+=12;
       if (kind!=='rect') note(mid,kind+'    '+line.slice(kind.length+1),width-2*x-26,'violet');
@@ -875,7 +941,7 @@ function sequence(lines) {
       const cx=self?x+(x>mid?-232:232):(x+end)/2;
       const rows=wrap((numbered?++number+'.  ':'')+text,self?418:Math.abs(end-x)-32);
       const g=item(), h=rows.length*22+8;
-      box(g,cx-(self?222:Math.abs(end-x)/2-5),y,self?444:Math.abs(end-x)-10,h,'#fff');
+      box(g,cx-(self?222:Math.abs(end-x)/2-5),y,self?444:Math.abs(end-x)-10,h,'var(--node-slate)');
       rows.forEach((s,i)=>label(g,cx,y+21+i*22,s));
       y+=h+3;
       arrow('M'+x+' '+y+(self?'h'+(x>mid?-75:75)+'v19H'+x:'H'+end),style==='-->>');
@@ -883,11 +949,12 @@ function sequence(lines) {
     }
   }
   for (const {x,name} of Object.values(actors)) {
-    svg('path',{d:'M'+x+' 40V'+y,stroke:'#a0afcd','stroke-width':1.5,'stroke-dasharray':'6 6'},lifelines);
+    svg('path',{d:'M'+x+' 40V'+y,stroke:'var(--lifeline)','stroke-width':1.5,'stroke-dasharray':'6 6'},lifelines);
     for (const top of [0,y]) {
       const g=item();
-      box(g,x-138,top,276,56,...palette.blue.slice(0,2));
-      label(g,x,top+34,name,17,palette.blue[2],600);
+      const [bg,border,ink]=nodeColors('blue');
+      box(g,x-138,top,276,56,bg,border);
+      label(g,x,top+34,name,17,ink,600);
     }
   }
   return [width,y+56];
@@ -1088,6 +1155,11 @@ $('#clear').onclick=clearSearch;
 
 $('#save').onclick=()=>{
   const copy=chart.cloneNode(true);
+  if (document.documentElement.dataset.theme === 'dark') {
+    copy.dataset.theme = 'dark';
+    const background = box(copy,-24,-24,width+48,height+48,getComputedStyle($('#canvas')).backgroundColor,'none',0);
+    copy.prepend(background);
+  }
   copy.querySelectorAll('.found').forEach(n=>n.classList.remove('match','found'));
   copy.setAttribute('viewBox',[-24,-24,width+48,height+48].join(' '));
   copy.setAttribute('width',width+48);
