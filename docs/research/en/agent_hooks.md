@@ -1,6 +1,6 @@
 # How coding agents implement hooks
 
-> Generated from the [Chinese source](../zh-CN/agent_hooks.md). Initial review **2026-12-07**. Event use cases and official documentation checked **2026-12-12**. SessionStart and SessionEnd comparisons added **2026-12-19**.
+> Generated from the [Chinese source](../zh-CN/agent_hooks.md). Initial review **2026-12-07**. Event use cases and official documentation checked **2026-12-12**. SessionStart and SessionEnd comparisons added **2026-12-19**. UserPromptSubmit comparison added **2026-12-21**.
 
 ## 1. Scope and evidence
 
@@ -322,7 +322,7 @@ flowchart TD
     cc_boot(["Startup / workspace trust"]) --> cc_setup["Setup ✏️<br/>(--init / --maintenance with CLAUDE_ENV_FILE)"]
     cc_setup --> cc_ss["SessionStart ✏️<br/>(startup / resume / clear / compact)"]
     cc_ss --> cc_ups{"UserPromptSubmit ⛔✏️<br/>(after slash parsing, before inference)"}
-    cc_ups -- "Exit 2 / block" --> cc_drop(["Drop prompt and abort turn"])
+    cc_ups -- "Exit 2 / block" --> cc_drop(["Show warning and abort turn"])
 
     subgraph cc_turn ["Turn loop"]
         cc_llm["Sample LLM<br/>(internal PostSamplingHook 👁 on completion)"]
@@ -389,7 +389,7 @@ See the event list in [coreSchemas.ts](../../../references/claude-code/src/entry
     **Use case** — Refresh branch information and unfinished work after resume or compaction, before the next inference.
   - `Setup` — On `--init`, `--init-only` or `--maintenance`, match `trigger` on `init|maintenance`. Collect `additionalContext` and supply `CLAUDE_ENV_FILE`. HTTP hooks are skipped.
     **Use case** — Reserve slow dependency checks or reindexing for explicit setup or maintenance.
-  - `UserPromptSubmit` — After basic and slash-command parsing, before submission, with no matcher. Exit 2 or `decision: "block"` discards the prompt and stops the request. Exit 0 stdout and `additionalContext` add up to 10,000 characters of context.
+  - `UserPromptSubmit` — Runs after basic input and slash-command parsing, before inference, with no matcher. Exit 2 or `decision: "block"` stops the request. The snapshot still quotes the input in a warning. Exit 0 stdout and `additionalContext` supply up to 10,000 characters per item.
     **Use case** — Catch pasted credentials before transmission or expand a ticket number into acceptance criteria.
   - `Stop` — At normal completion on the main thread with no pending tools, without a matcher. Receives `stop_hook_active` and optional `last_assistant_message`. Exit 2 or a blocking error sends a meta message and continues the loop. API errors skip this event.
     **Use case** — Run the full suite once edits are complete. Return the first actionable failure and use `stop_hook_active` to bound retries.
@@ -1171,82 +1171,205 @@ flowchart TD
 
 ### 5.1 SessionStart
 
-`SessionStart` lets extensions prepare state when a session starts or its context is rebuilt. **What triggers the event again? Will the next model request wait for the handler and use its output?** Startup logging can run in the background. Restoring constraints lost during compaction must finish before inference resumes.
+`SessionStart` is **an initialization event for session creation or context reconstruction**. Agents differ in whether compaction triggers it again, whether it can inject context and whether it can block execution.
 
-#### When each agent fires the event
+#### 1. When each agent fires the event
+
+This comparison draws on the source code under `references/` and the latest official documentation.
 
 | Trigger | Claude Code | Codex | Grok Build | Pi | OpenCode V2 | DeepSeek Harness |
-| --- | --- | --- | --- | --- | --- | --- |
+|---|---|---|---|---|---|---|
 | Start a new session | `startup` | `startup` | `new` | `startup` | `session.created` | `startup` |
-| Create a session while running¹ | `clear` | `clear` | `new` | `new` | `session.created` | `startup` |
+| Create a session while running | `clear`¹ | `clear`¹ | `new` | `new` | `session.created` | `startup` |
 | Resume a previous session | `resume` | `resume` | `load` | `resume` | — | `resume` |
 | Clear context | `clear` | `clear` | — | — | — | — |
-| After manual compaction | `compact` | `compact` | — | `session_compact` | — | — |
-| After automatic compaction | `compact` | `compact` | — | `session_compact` | — | — |
-| Fork a session | `fork`² | `fork` | — | `fork` | `session.fork` | — |
+| After manual compaction | `compact` | `compact` | — | Separate event | Separate event | — |
+| After automatic compaction | `compact` | `compact` | — | Separate event | Separate event | — |
+| Fork a session | `fork` | `fork` | — | `fork` | `session.fork` | — |
 | Reload extensions | — | — | — | `reload` | — | — |
 
-¹ For Claude Code and Codex, this row covers starting a new conversation by clearing the current context. Pi distinguishes process startup from running `/new` within a session.
+¹ Start a new conversation by clearing the current session. A `—` means the review found no corresponding SessionStart trigger. The OpenCode and DeepSeek Harness columns show comparable mechanisms.
 
-² The Claude Code online reference includes `fork`. The local snapshot predates that value.
+Two differences between the source and the documentation stand out.
 
-The table lists `source` for `SessionStart` or `reason` for Pi. Pi’s `session_compact` and OpenCode V2’s `session.created` and `session.fork` are separate events. The DeepSeek Harness column uses the compatibility plugin mapping. **—** means the review found no matching trigger at that point. For example, OpenCode V2 runs `session.compaction` before sending the compaction request, too early to restore context after successful compaction.
+- The Claude Code snapshot has four `source` values. The [latest official documentation](https://code.claude.com/docs/en/hooks#sessionstart) also includes `fork`.
+- The Grok Build documentation uses `startup` and `resume` as examples. The [actual call site](../../../references/grok-build/crates/codegen/xai-grok-shell/src/agent/mvp_agent/agent_ops.rs#L5075) passes `new` or `load` depending on whether the message history is empty.
 
-#### Timing and capabilities across six projects
+#### 2. Implementation differences
 
-| Project | Trigger and matching values | How the caller handles results |
-| --- | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/hooks#sessionstart) | New session `startup`, restored session `resume`, after clearing `clear`, after manual or automatic compaction `compact`. The online reference also lists `fork`. The [local snapshot](../../../references/claude-code/src/utils/sessionStart.ts#L35-L43) has only the first four | After terminal startup or a clear, the first prompt waits for synchronous hooks. Use stdout or `additionalContext` for context, `initialUserMessage` for an initial message and `CLAUDE_ENV_FILE` for later shell commands. The snapshot ignores blocking errors |
-| [Codex](https://developers.openai.com/codex/hooks/#sessionstart) | The root session queues `startup`, `resume`, `clear`, `fork` or `compact`. It processes start events before `UserPromptSubmit` on the first turn and successful compactions before the next model request | Synchronous hooks can add developer context through stdout or `additionalContext`. Returning `continue: false` stops the current turn. Subagents use `SubagentStart` |
-| [Grok Build](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/agent/mvp_agent/agent_ops.rs#L5075-L5081) | The main session sends `new` for empty history and `load` otherwise. The bundled guide gives `startup` and `resume` as examples, which differ from this call site. Subagents skip the event | Runs in the background without blocking creation. It cannot inject context through stdout or stop the first turn. Use it for logging or displaying a `systemMessage` |
-| [Pi](https://docs.pi.dev/latest/extensions#session_start) | The `reason` on `session_start` distinguishes process startup `startup`, extension reload `reload`, new session `new`, switching to an existing session `resume` and fork or clone `fork`. Successful compaction emits `session_compact` separately | Extensions can read the current branch history to rebuild state. Use `session_before_switch` or `session_before_fork` to cancel a switch or fork. Edit the system prompt in `before_agent_start` |
-| [OpenCode V2](https://github.com/anomalyco/opencode/blob/75567393ba878a3b82ed60031f98ec49a9c35de0/packages/core/src/session.ts#L322-L414) | Creation publishes `session.created`. Forking triggers `session.fork` afterward. They have no shared `SessionStart` return protocol | Subscribe to creation events or add a notice to a branch. Use `session.context` to change system instructions, messages or tools sent to the model |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/agent-loop/src/index.ts#L620-L680) | The native `session/created` event marks session creation. Experimental compatibility plugins map `SessionStart` to `agent/created`. The factory passes `startup` or `resume` | The runtime awaits listeners in sequence before releasing queued input. Native listeners can fail creation by throwing. The [compatibility plugin](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/experimental/hooks-codex/src/index.ts#L191-L201) uses `agent.inject` for context and catches script exceptions to log warnings |
+| Agent | Execution timing | Inject model context | Block execution |
+|---|---|---|---|
+| Claude Code | Runs at startup and waits for synchronous hooks before sending the first message | ✅ | Blocking errors cannot prevent startup |
+| Codex | At the start of the first turn, before `UserPromptSubmit` | ✅ | ✅ Can stop the current turn |
+| Grok Build | Runs asynchronously in the background when the main session starts | ❌ | ❌ |
+| Pi | After the session loads and extensions are bound | Through the extension API or other events | ❌ |
+| OpenCode V2 | Distributed across session events and request assembly | Through `session.context` | Depends on the event |
+| DeepSeek Harness | After agent creation, before releasing queued input | ✅ | An exception from a native listener can cause creation to fail |
 
-**A single user message can trigger `SessionStart` several times.** Codex [records the source](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/session/session.rs#L2359-L2396) when it creates the session and [runs pending hooks in order](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/hook_runtime.rs#L143-L211) when it starts handling input. If automatic compaction follows tool execution, the model continues in the same turn. Waiting for the next user message to restore constraints would leave that continuation without them.
+Several implementations are worth a closer look.
+
+##### Claude Code
+
+Hooks can supply the following.
+
+- `additionalContext` injects context for the model.
+- `initialUserMessage` supplies an initial user message.
+- `CLAUDE_ENV_FILE` sets environment variables for later shell tools.
+- `watchPaths` registers files to watch for changes.
+
+[Official documentation](https://code.claude.com/docs/en/hooks#sessionstart) · [Local source](../../../references/claude-code/src/utils/sessionStart.ts#L35)
+
+##### Codex
+
+Codex queues pending events. It records the `source` when creating a session and runs the hook when it starts handling the user request.
+
+```text
+Create or resume a session
+    ↓
+Queue pending SessionStart
+    ↓
+Wait for user input
+    ↓
+Run SessionStart
+    ↓
+Run UserPromptSubmit
+    ↓
+Request a model response
+```
+
+If automatic compaction occurs mid-turn, Codex runs `SessionStart(compact)` before the next model request without waiting for another user message.
+
+A single user message can therefore trigger `SessionStart` several times.
+
+[Official documentation](https://learn.chatgpt.com/docs/hooks#sessionstart) · [Event dispatch](../../../references/codex/codex-rs/core/src/hook_runtime.rs#L143) · [Lifecycle tests](../../../references/codex/codex-rs/core/tests/suite/hooks.rs#L1734)
+
+##### Pi
+
+Pi separates session initialization from model context injection.
+
+- `session_start` initializes extension state.
+- `before_agent_start` modifies the system prompt.
+- `session_compact` handles completed compaction.
+- `session_shutdown` releases resources.
+
+For example, the official [claude-rules.ts](../../../references/pi/packages/coding-agent/examples/extensions/claude-rules.ts#L54) extension scans rule files in `session_start` and adds the list of rules to the system prompt in `before_agent_start`.
+
+[Official Pi extension documentation](https://docs.pi.dev/latest/extensions#session_start)
+
+#### 3. What SessionStart can do
+
+I would group the uses into eight categories.
+
+| Use | Examples | Suitable `source` values |
+|---|---|---|
+| **Supply environment information** | Git branch, uncommitted changes, operating system, Python version and working directory | All |
+| **Configure the shell** | Activate a virtual environment, set PATH and load direnv | `startup`, `resume`, `fork` |
+| **Load project rules** | Dynamically load coding conventions, project constraints and directory-specific rules | All |
+| **Load long-term memory** | User preferences, past experience, project knowledge and the previous task summary | `startup`, `resume`, `fork` |
+| **Restore runtime state** | Restore the task list, progress and internal extension state | `resume`, `fork` |
+| **Restore information lost during compaction** | Reintroduce key constraints, unfinished tasks and important decisions | `compact` |
+| **Initialize external resources** | Create temporary directories, start file watchers, establish database connections and warm caches | `startup`, `resume`, `fork` |
+| **Audit and notify** | Record the session start time, model, working directory and source, and display a startup message | All |
+
+Several uses are easy to overlook.
+
+##### 3.1 Restore key constraints after compaction
+
+Compaction can lose requirements the user specified earlier in the conversation.
+
+- Do not modify the database schema.
+- Change only the module in scope for the current task.
+- Run the specified tests after every change.
+- Preserve agreed design decisions.
+
+Use `SessionStart(compact)` to restore these details from persistent state, reducing dependence on the completeness of the summary.
+
+##### 3.2 Reconstruct extension state from message history
+
+Pi’s [Todo extension](../../../references/pi/packages/coding-agent/examples/extensions/todo.ts#L132) walks previous tool results in `session_start` to rebuild the current task list.
+
+The extension can recover the right state when resuming or forking a session without maintaining its own persistence mechanism.
+
+##### 3.3 Customize initialization for forks
+
+A fork inherits its parent’s history but may have a different task.
+
+A `SessionStart(fork)` handler can perform several actions.
+
+- Inject the parent session ID and fork origin.
+- Create a separate temporary working directory.
+- Initialize independent task state.
+- Tell the model it is working in a fork.
+- Avoid inheriting stale runtime resources from the parent session.
+
+##### 3.4 Perform deterministic work up front
+
+An agent may need to run these commands at the start of every task.
+
+```bash
+git branch --show-current
+git status --short
+python --version
+```
+
+Collecting and injecting the results through `SessionStart` can save inference rounds and tool calls.
+
+#### 4. Design suggestions for nanoPyCodeAgent
+
+For the [0.13.x development notes](../../dev_notes/zh-CN/0.13.x.md#L21) you are writing, I suggest adopting the five `source` values from Claude Code and Codex along with Pi’s approach to extension state.
+
+##### Timing
+
+| source | Definition |
+|---|---|
+| `startup` | After creating a session and completing basic initialization |
+| `resume` | After loading a previous session |
+| `clear` | After clearing the current session’s context |
+| `compact` | After manual or automatic compaction succeeds and the new context is ready |
+| `fork` | After creating a fork and inheriting message history |
+
+In every case, **session state should be ready and the next model request should still be pending**.
+
+##### Suggested capabilities
+
+- `matcher` filters on `source`.
+- `additionalContext` injects extra model context.
+- `env` sets environment variables for later shell tools in the current session.
+- `systemMessage` displays a message to the user.
+- Allow hooks to perform initialization, auditing and other external side effects.
+
+Running `export` in a hook subprocess cannot change the parent process’s environment. The agent needs a mechanism to pass environment variables to subsequent commands.
+
+##### Lifecycle design
 
 ```mermaid
 flowchart TD
-    A["Start / resume / clear / fork"] --> B["Queue source and wait for first input"]
-    B --> C["SessionStart (match source)"]
-    C --> D["UserPromptSubmit"]
-    D --> E["Request model response"]
-    E --> F{"Tool call needed?"}
-    F -- Yes --> G["Execute tool"]
-    G --> H{"Automatic compaction?"}
-    H -- No --> E
-    H -- Success --> I["SessionStart(compact)"]
-    I --> E
-    F -- No --> J["End turn and wait for next input"]
-    J --> D
+    A[New session] --> S
+    B[Resume session] --> S
+    C[Clear session] --> S
+    D[Fork session] --> S
+
+    S[SessionStart] --> W[Wait for user input]
+    W --> U[UserPromptSubmit]
+    U --> M[Request model response]
+    M --> T{Tool call needed?}
+    T -->|Yes| E[Execute tool]
+    E --> P{Compaction needed?}
+    P -->|No| M
+    P -->|Yes| K[Compact context]
+    K --> SC["SessionStart(compact)"]
+    SC --> M
+    T -->|No| F[TurnStop]
+    F --> W
 ```
 
-The diagram shows the path where hooks allow execution. [Codex lifecycle tests](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/tests/suite/hooks.rs#L2357-L2640) also cover manual compaction taking effect on the next turn, repeated automatic compactions within a turn and a hook stopping the next model request.
-
-#### Practical uses
-
-The table suggests `source` filters for Claude Code and Codex. Available capabilities depend on the host.
-
-| Use | Suggested sources | Example |
-| --- | --- | --- |
-| Supply environment details | All | Collect the Git branch, uncommitted changes, working directory and Python version up front to save model tool calls |
-| Configure the shell | `startup`, `resume`, `fork` | Activate a virtual environment, load direnv or adjust `PATH`. Example 5 in section 7.7 combines shell setup with repository context |
-| Load project rules | All | Pi’s [claude-rules.ts](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/claude-rules.ts#L54-L81) scans rule files at startup and adds the list to the system prompt in `before_agent_start` |
-| Load long-term memory | `startup`, `resume`, `fork` | Filter user preferences, project knowledge and the previous task summary by project before injecting them |
-| Restore runtime state | `resume`, `fork` | Pi’s [todo.ts](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/todo.ts#L116-L133) reads tool results on the current branch to reconstruct the task list and next ID |
-| Restore details lost in compaction | `compact` | Recover allowed directories, agreed design decisions and required tests from persistent task records |
-| Initialize or isolate resources | `startup`, `resume`, `fork` | Start file watchers or warm caches. On a fork, record the parent session ID and allocate a separate temporary directory to protect the parent’s working files |
-| Audit and notify | All | Record session ID, source, time, model and working directory. Distinguish creation, resume and compaction to avoid counting compactions as new sessions |
-
-#### Design suggestions for nanoPyCodeAgent
-
-Match `source` against `startup`, `resume`, `clear`, `compact` and `fork`. Finish basic initialization on startup, load the relevant history on resume or fork, and establish the new context after clearing or compacting. **Dispatch once state is ready and make synchronous hook results available to the next model request.** If compaction fails, retain the previous context and skip `SessionStart(compact)`.
-
-Route each output to its intended recipient. The model receives `additionalContext`, the user sees `systemMessage` and later shell tools inherit session-level `env` saved by the host. Running `export` in a child process cannot change the parent’s environment. Make handlers safe to repeat by reusing resources per session ID and refreshing context by source. This avoids restarting watchers or appending duplicate `PATH` entries after every compaction.
+**The key point is that `SessionStart` can fire several times in the same session.** Support matching by `source` and make hooks idempotent to avoid recreating resources, starting duplicate background processes or reloading environment variables after every compaction.
 
 ### 5.2 SessionEnd
 
-`SessionEnd` lets extensions save state and release resources when a session instance ends. **The key question is whether the host is about to dispose of this instance.** A session can have many turn endings (`TurnStop`) or close before the user submits a single message. A session ending says nothing about whether the task succeeded.
+The core meaning of `SessionEnd` is that **the host is about to dispose of the current session, giving hooks a final chance to access its state and perform cleanup.**
+
+Compared with `TurnStop`, the key difference is frequency. A session can contain many turns. `TurnStop` can fire many times, while `SessionEnd` typically fires once in the lifetime of a session instance.
 
 #### When each agent fires the event
 
@@ -1271,18 +1394,255 @@ Route each output to its intended recipient. The model receives `additionalConte
 
 The first four agent columns show the `reason` for `SessionEnd` or Pi’s `session_shutdown`. OpenCode V2 and DeepSeek Harness list separate events. **—** means we found no direct end notification for that action. If the action also closes the session or removes it from the Session Store, follow the corresponding disposal path.
 
-#### Timing and capabilities across six projects
+#### I. When each agent fires the event
 
-| Project | Trigger and matching values | How the caller handles results |
-| --- | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/hooks#sessionend) | Match `reason` on clear `clear`, interactive switch `resume`, sign-out `logout`, exit at the prompt `prompt_input_exit` or other exits `other`. Version v2.1.234 removed the snapshot’s `bypass_permissions_disabled` value | The default timeout is 1.5 seconds. Claude Code discards JSON output. Hooks cannot prevent exit or switching |
-| [Codex](https://developers.openai.com/codex/hooks/#sessionend) | Root sessions only, with `reason` fixed at `other`. Fires on normal shutdown or when archiving or deleting an open conversation. The online guide says that after switching away, automatic cleanup requires 30 minutes of inactivity with no client holding the conversation open | After [shutting down execution processes and MCP](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/session/handlers.rs#L556-L591), Codex attempts to flush the transcript for synchronous commands to read. The timeout defaults to 1 second and caps at 3 seconds. Output cannot keep the session open |
-| [Grok Build](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs#L76-L112) | Explicit shutdown `shutdown` or command channel closure `channel_closed`. Child sessions also fire the event with `subagentType` | Observation only, with a 1.5 second default. The main session emits an extra observe-only `Stop` after `SessionEnd`. Children skip this `Stop`. Count only `Stop` events with `reason=end_turn` for normal turns. See the [ordering test](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/session/acp_session_tests/turn_end_reporting_tests.rs#L578-L614) |
-| [Pi](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/docs/extensions.md#session_shutdown) | The outgoing extension instance receives `session_shutdown` before disposal. The `reason` distinguishes exit `quit`, reload `reload`, new session `new`, resume `resume` and fork or clone `fork` | [Waits for cleanup before disposing of the old instance](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/src/core/agent-session-runtime.ts#L186-L196). To cancel a switch or fork, use the corresponding before event |
-| [OpenCode V2](https://github.com/anomalyco/opencode/blob/75567393ba878a3b82ed60031f98ec49a9c35de0/packages/plugin/src/promise/session.ts#L193-L225) | No single `SessionEnd` hook. Subscribe to `session.archived` and `session.deleted` separately. The session can resume work after `experimental.idle` fires just before it goes idle | Closing a plugin’s `Scope` releases its resources. For per-session resources, distinguish idle, archive and deletion |
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/session/src/index.ts#L53-L83) | Fires `session/disposed` once when an announced session leaves the Session Store, including rollback during creation. A separate `agent/disposed` event reports agent disposal | The host isolates errors in disposal listeners. For persistence it awaits all `session/flush` listeners. A session can reach this checkpoint multiple times |
+I checked the source of all six agents under `references/` and the official Claude Code and Codex documentation.
 
-**`SessionStart` and `SessionEnd` do not always pair up.** In Claude Code, [clearing the conversation](../../../references/claude-code/src/commands/clear/conversation.ts#L69) ends the old instance while the process keeps running. [Compaction](../../../references/claude-code/src/services/compact/compact.ts#L591-L594) preserves the instance. Extensions can restore context and keep the original file watcher running.
+| Agent | Event | When it fires | Can it prevent shutdown? |
+|---|---|---|---|
+| Claude Code | `SessionEnd` | Exit, clear, switch sessions or sign out | No |
+| Codex | `SessionEnd` | The main session instance shuts down or is reclaimed | No |
+| Grok Build | `SessionEnd` | Explicit shutdown or command channel closure | No |
+| Pi | `session_shutdown` | Exit, reload extensions, create, resume or fork a session | No |
+| OpenCode | No direct equivalent | Plugin Scope releases resources. Separate events cover archiving and deletion | — |
+| DeepSeek Harness | `session/disposed` | The session instance leaves the Session Store | No |
+
+##### 1. Claude Code
+
+The `reason` field distinguishes why a session ended.
+
+| reason | Trigger |
+|---|---|
+| `clear` | Run `/clear` |
+| `resume` | Switch to another session through interactive `/resume` |
+| `logout` | Sign out |
+| `prompt_input_exit` | Exit at the prompt |
+| `other` | Other exit reasons |
+
+The default timeout is **1.5 seconds**. A matcher can filter on `reason`. Claude Code ignores decisions returned by the hook.
+
+When the user runs `/clear`, the process stays alive even though the old session has ended.
+
+```text
+SessionStart(startup)
+    ↓
+Several turns
+    ↓
+User runs /clear
+    ↓
+SessionEnd(clear)
+    ↓
+SessionStart(clear)
+    ↓
+Several turns
+    ↓
+User exits
+    ↓
+SessionEnd(prompt_input_exit)
+```
+
+See the [official documentation](https://code.claude.com/docs/en/hooks#sessionend) · [clear implementation](../../../references/claude-code/src/commands/clear/conversation.ts#L69) · [exit implementation](../../../references/claude-code/src/utils/gracefulShutdown.ts#L473)
+
+##### 2. Codex
+
+The Codex session lifecycle is largely independent of the client lifecycle.
+
+- Codex shuts down normally.
+- The user archives or deletes an open conversation.
+- Codex reclaims a conversation after it has been idle and unopened by any client for 30 minutes.
+- Switching to another conversation does not immediately fire `SessionEnd`.
+- Subagents do not fire this event.
+
+Currently `reason` is always `other`. The default timeout is **1 second**, with a **3 second** limit.
+
+The source shows the following approximate execution order.
+
+```text
+Stop background hooks
+    ↓
+Shut down execution processes, MCP and other resources
+    ↓
+Flush the transcript to disk
+    ↓
+SessionEnd
+    ↓
+Further internal cleanup
+```
+
+The hook can therefore read the final transcript, but MCP tools are no longer available.
+
+See the [official documentation](https://developers.openai.com/codex/hooks/#sessionend) · [shutdown sequence](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/session/handlers.rs#L556) · [hook implementation](https://github.com/openai/codex/blob/a288a05db820a4e4fa414141f69f8c1a3902d6b4/codex-rs/core/src/hook_runtime.rs#L527)
+
+##### 3. Grok Build
+
+There are two main reasons for shutdown.
+
+- `shutdown` means the session received an explicit shutdown command.
+- `channel_closed` means the session command channel closed.
+
+The default timeout is **1.5 seconds**, with a **60 second** limit. Child agents also fire `SessionEnd`, identified by `subagentType`.
+
+One distinctive feature is that Grok emits an extra observe-only `Stop` when the main session ends.
+
+```text
+SessionEnd
+    ↓
+Stop(reason=shutdown or channel_closed)
+    ↓
+Automatically save memory
+    ↓
+Clean up other resources
+```
+
+I found that [line 145 of the existing survey](agent_hooks.md#L145) had the order of these two events reversed. Both the source and unit tests establish the order as `SessionEnd → Stop`.
+
+> Note that commit `390ad2b` corrected the ordering issue described above.
+
+See the [source](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/session/acp_session_impl/run_loop.rs#L78) · [unit test](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/session/acp_session_tests/turn_end_reporting_tests.rs#L578)
+
+##### 4. Pi
+
+Pi offers a useful model for nanoPyCodeAgent. It ties this event to the lifetime of an extension runtime instance.
+
+| reason | Trigger |
+|---|---|
+| `quit` | Exit the program |
+| `reload` | Reload extensions |
+| `new` | Create a new session |
+| `resume` | Resume another session |
+| `fork` | Fork the current session and switch to the new one |
+
+When the user switches sessions, Pi follows this sequence.
+
+```text
+session_shutdown (old instance)
+    ↓
+Dispose of the old runtime instance
+    ↓
+Reload and bind extensions
+    ↓
+session_start (new instance)
+```
+
+This lets extensions pair resource allocation with cleanup.
+
+See the [extension documentation](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/docs/extensions.md#L601) · [runtime source](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/src/core/agent-session-runtime.ts#L186)
+
+##### 5. OpenCode and DeepSeek Harness
+
+OpenCode V2 has no direct public equivalent of `SessionEnd`. Plugins can use Scope to manage resource lifetimes and subscribe to events such as `session.archived` and `session.deleted`. The `experimental.idle` hook is closer to the end of a turn.
+
+DeepSeek Harness separates several responsibilities.
+
+| Event | Responsibility |
+|---|---|
+| `agent/disposed` | Dispose of an agent instance |
+| `session/disposed` | Dispose of a session instance and release related resources |
+| `session/flush` | Wait for storage backends to flush. This can happen several times during a session |
+
+The separation of persistence from resource disposal is particularly useful here.
+
+See the [OpenCode hook definitions](https://github.com/anomalyco/opencode/blob/75567393ba878a3b82ed60031f98ec49a9c35de0/packages/plugin/src/promise/session.ts#L209) · [DSH event definitions](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/packages/core/session/src/index.ts#L52)
+
+#### II. What can SessionEnd do?
+
+##### 1. Release session resources
+
+This is the most natural use case, paired with `SessionStart`.
+
+| SessionStart | SessionEnd |
+|---|---|
+| Start a development server | Stop the development server |
+| Create a Docker container or VM | Destroy the container or VM |
+| Create a temporary directory | Clean up the temporary directory |
+| Acquire a resource lock | Release the lock |
+| Open a database connection | Close the connection |
+| Start a file watcher | Stop the file watcher |
+
+Pi has a working [extension example](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/gondolin/index.ts#L407) that starts a VM on `session_start` and closes it on `session_shutdown`.
+
+##### 2. Persist session state and memory
+
+- Save the current session’s to-do list.
+- Save unfinished tasks and their progress.
+- Extract lessons worth retaining from the session.
+- Generate a handoff summary for restoring context when the session resumes.
+- Queue the transcript for indexing in a vector database.
+
+This can work together with `SessionStart` to restore context.
+
+```text
+SessionEnd
+    ↓
+Save task progress, lessons and a handoff summary
+    ↓
+Persistent storage
+    ↓
+SessionStart
+    ↓
+Read and inject relevant context
+```
+
+If generating the summary requires an LLM call, put the job on a durable queue for asynchronous processing to avoid a long delay at shutdown.
+
+##### 3. Audit and collect statistics
+
+- Record session start and end times.
+- Track token usage and costs.
+- Count tool calls and measure their failure rate.
+- Count permission approvals and denials.
+- Record the session end reason.
+- Archive the trajectory and generate a session report.
+
+Grok Build provides an official [session-log.sh example](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-hooks/examples/hooks/bin/session-log.sh) that logs session activity through `SessionStart` and `SessionEnd`.
+
+##### 4. Preserve work in progress
+
+- Save the current Git diff.
+- Take a code snapshot.
+- Back up uncommitted changes.
+- Automatically commit code according to the user’s configuration.
+
+Pi also provides an [auto-commit-on-exit.ts example](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/auto-commit-on-exit.ts).
+
+##### 5. Integrate with external systems
+
+- Notify the scheduler that the current agent has exited.
+- Update the run status in a task management system.
+- Release distributed task locks.
+- Send a session end notification.
+- Report final runtime metrics.
+
+Distinguish **session termination from task success**. A user exit, an exhausted budget or an API error can all end a session.
+
+#### III. Do SessionStart and SessionEnd always come in pairs?
+
+**Not always.** This is particularly relevant to the design in your current [0.13.x development notes (Chinese)](../../dev_notes/zh-CN/0.13.x.md#L19).
+
+For example, Claude Code and Codex fire `SessionStart(compact)` after context compaction without firing `SessionEnd` for it.
+
+The original session continues after compaction, and its resources remain valid.
+
+I suggest the following rules for nanoPyCodeAgent.
+
+| Operation | SessionEnd | SessionStart |
+|---|---|---|
+| Start the program | — | `startup` |
+| Finish a turn normally | — | — |
+| Interrupt the turn and keep waiting for input | — | — |
+| Compact context | — | `compact` |
+| `/clear` | `clear` | `clear` |
+| Switch to a previous session | `resume` | `resume` |
+| Fork and switch to the new session | `fork` | `fork` |
+| Fork while keeping the original session running | No event for the original session | `fork` for the new session |
+| Exit normally via `/exit`, EOF or similar | `exit` | — |
+| End a headless run | `completed` or another reason | — |
+| Exit due to an unrecoverable error | `error` | — |
+
+Hooks that start resources on `SessionStart` should filter on `source` or be idempotent to avoid starting duplicate resources after compaction.
+
+<details>
+<summary>Clearing a session and compacting context in Claude Code</summary>
 
 ```mermaid
 flowchart TD
@@ -1296,21 +1656,284 @@ flowchart TD
     F -- "Exit at the prompt" --> G["SessionEnd(prompt_input_exit)"]
 ```
 
-#### Practical uses
+</details>
 
-| Use | Example |
-| --- | --- |
-| Release session resources | Stop watchers, release locks and remove the instance’s temporary directory. Pi’s [Gondolin extension](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/gondolin/index.ts#L407-L422) prepares a VM at session start and waits for it to close at shutdown |
-| Save progress and memory | Record unfinished work, decisions and next steps for `SessionStart(resume)`. Put model summaries and indexing jobs on a durable queue |
-| Audit and report usage | Log the session ID, directory and time as Grok’s [session-log.sh](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-hooks/examples/hooks/bin/session-log.sh) does. Combine them with token usage, costs and tool call counts collected during the run |
-| Preserve work in progress | Save a Git diff or take a snapshot. When adapting Pi’s [auto-commit example](https://github.com/earendil-works/pi/blob/3b8a8661806cbbcbb33721d53c0b1177f2d852da/packages/coding-agent/examples/extensions/auto-commit-on-exit.ts), check `reason` to distinguish exit from reload |
-| Notify external systems | Tell the scheduler to release the execution slot. Report the end reason and task outcome separately so running out of budget never counts as success |
+#### IV. Design suggestions for nanoPyCodeAgent
 
-#### Design suggestions for nanoPyCodeAgent
+To keep the project simple, I suggest the following definition of `SessionEnd` in the development notes.
 
-Match the end `reason`. In interactive mode, use `exit` for `/exit` or EOF. On clear, resume or fork, emit `clear`, `resume` or `fork` only for an instance being replaced. Keep the current instance and its resources when forking without closing the parent, compacting, completing a turn or returning to the prompt after an interruption. In headless mode, distinguish normal return `completed`, turn limit `max_turns_exhausted`, time limit `time_budget_exhausted` and unrecoverable failure `error`.
+> - `SessionEnd`
+>   - Fires when the current session is about to end, including program exit, clearing or switching sessions, the end of a headless run and exit due to an unrecoverable error. Compaction and individual turn endings do not trigger it.
+>   - Possible uses
+>     - Release session resources such as temporary files, background processes, containers and locks.
+>     - Save session state, task progress and long-term memory.
+>     - Write audit logs and track token usage, costs and tool calls.
+>     - Archive the transcript and notify external systems.
+>   - Support a `matcher` on the session end `reason`.
+>   - Treat this as a notification. The hook cannot prevent the session from ending.
 
-Centralize teardown in `finally`. Flush the transcript, dispatch `SessionEnd`, then release remaining state. **Fire at most once per started instance. Hooks can observe shutdown but cannot prevent it or request another model turn.** Consider a default timeout of 2 seconds. Log a warning on failure or timeout and preserve the original exit code. A forced kill can skip cleanup entirely, so persist critical data throughout the run and make cleanup safe to retry.
+I also suggest making these execution constraints explicit.
+
+- **Order**. Run after flushing the transcript and before disposing of session state.
+- **Frequency**. Fire at most once per started session instance.
+- **Timeout**. Use a short, independent timeout, for example a default of 2 seconds.
+- **Errors**. Log a warning if the hook fails and preserve the agent’s original exit code.
+- **Reliability**. Use `finally` to dispatch the event whenever possible. A forced kill or power loss can prevent it from running, so persist critical data throughout the session.
+
+The design principle I would emphasize is that **`TurnStop` decides whether the current task should continue, while `SessionEnd` handles cleanup when the current session ends.** The latter can therefore omit blocking, continuation and context injection.
+
+### 5.3 UserPromptSubmit
+
+Based on the [hook study](../../../docs/research/en/agent_hooks.md#L132) and the source code of the six agents in `references/`, I think the central idea of `UserPromptSubmit` is to **give extensions a chance to check and supplement user input before the agent accepts it for processing.**
+
+#### 1. Meaning
+
+The user has submitted a message for the agent to process. The agent fires the hook before accepting that message.
+
+This event has three key properties.
+
+- **Each user submission is a separate event.** The hook fires once per submitted message.
+- **The hook can intervene before processing.** It can decide whether to accept the message.
+- **The hook can add context.** It can supply information the model needs based on the current input.
+
+A single user message that leads to 10 model calls and 20 tool calls will typically trigger `UserPromptSubmit` only once.
+
+#### 2. Timing
+
+The following diagram shows the recommended position in the flow.
+
+```mermaid
+flowchart TD
+    A[Wait for user input] --> B[User submits a message]
+    B --> C{Local command?}
+    C -->|Yes| D[Run local command]
+    D --> A
+    C -->|No| E[[UserPromptSubmit]]
+    E -->|Block| F[Show the reason to the user]
+    F --> A
+    E -->|Allow| G[Record the user message and added context]
+    G --> H[Call the model]
+    H --> I{Tool calls?}
+    I -->|Yes| J[Run tools and record results]
+    J --> H
+    I -->|No| K[[TurnStop]]
+    K --> A
+```
+
+**I recommend firing the hook after determining that the agent needs to process the input and before writing it to conversation history.**
+
+Implementations vary across agents.
+
+##### Comparing the six agents
+
+| Agent | Corresponding event | Timing | Capabilities |
+|---|---|---|---|
+| Claude Code | `UserPromptSubmit` | After basic input handling and slash-command parsing, once `shouldQuery` is true | Block, inject context |
+| Codex | `UserPromptSubmit` | Before writing initial or mid-turn user input to conversation history | Block, inject context |
+| Grok Build | `UserPromptSubmit` | After handling slash commands, before persisting user messages and parsing skill content | Block, observe |
+| Pi | `input` | After handling extension commands, before expanding skills and prompt templates | Rewrite, consume or pass through |
+| OpenCode | `session.prompt` | Before reading attachments, expanding skills and queuing messages | Rewrite input, change delivery |
+| DeepSeek Harness | Compatibility mapping to `agent/pre-step` | After claiming messages from the inbox, before the model step starts | Block, inject context |
+
+##### Implementation details worth noting
+
+**Claude Code**
+
+```typescript
+const result = await processUserInputBase(...)
+
+if (!result.shouldQuery) {
+  return result
+}
+
+for await (const hookResult of executeUserPromptSubmitHooks(...)) {
+  ...
+}
+```
+
+Slash commands handled entirely locally skip this event. Even after command parsing, the hook receives text extracted from the original input.
+
+The source also distinguishes `decision: "block"` from `continue: false`.
+
+- `block` discards the user message prepared for submission, but the system warning in this snapshot still contains the original input.
+- `continue: false` stops processing and keeps the original message.
+
+The study’s description of “erasing the prompt” therefore needs a qualification.
+
+See [processUserInput.ts:153-269](../../../references/claude-code/src/utils/processUserInput/processUserInput.ts#L153).
+
+**Codex**
+
+Codex provides a useful model for nanoPyCodeAgent. It explicitly separates input inspection from recording.
+
+```rust
+let hook_outcome = inspect_pending_input(...).await;
+
+if hook_outcome.should_stop {
+    // Reject the input
+} else {
+    record_pending_input(...).await;
+}
+```
+
+This also covers `steer`, an instruction the user adds while the agent is working on a task.
+
+Tool results and communication between agents skip this event.
+
+See [hook_runtime.rs:784-828](../../../references/codex/codex-rs/core/src/hook_runtime.rs#L784) and [turn.rs:1223-1279](../../../references/codex/codex-rs/core/src/session/turn.rs#L1223).
+
+**Grok Build**
+
+Grok distinguishes input sources. It enforces a block only for human input submitted to the main agent. Subagent inputs and synthetic wake messages generally allow observation only. Some untrusted model-generated inputs skip the hook entirely.
+
+See [turn.rs:903-985](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs#L903) and [hook_dispatch.rs:437-442](../../../references/grok-build/crates/codegen/xai-grok-shell/src/session/acp_session_impl/hook_dispatch.rs#L437).
+
+**Pi and OpenCode**
+
+Both provide a programmable input preprocessing stage where extensions can modify the input directly.
+
+- Pi supports three results, `continue`, `transform` and `handled`.
+- OpenCode can change text, files, skills, agents and message delivery.
+
+See [Pi agent-session.ts:2254-2286](../../../references/pi/packages/coding-agent/src/core/agent-session.ts#L2254) and [OpenCode prompt.ts:34-90](../../../references/opencode/packages/core/src/session/prompt.ts#L34).
+
+**DeepSeek Harness**
+
+The native `agent/inbox/inserted` event only reports that a message entered the queue. Both the Claude Code and Codex compatibility plugins map `UserPromptSubmit` to `agent/pre-step`. They run only when new messages are present and may check several messages together.
+
+See [agent.ts:286-311](../../../references/deepseek-harness/packages/core/agent-loop/src/agent.ts#L286) and [hooks-codex/index.ts:204-228](../../../references/deepseek-harness/packages/experimental/hooks-codex/src/index.ts#L204).
+
+#### 3. Uses
+
+##### ① Check and block user input
+
+This is the most typical use.
+
+- Detect accidentally pasted API keys, passwords, private keys and other sensitive information.
+- Check whether the request complies with organizational policies.
+- Check for missing task information.
+- Ask for clarification or confirmation on specific requests.
+
+If a user accidentally pastes a connection string containing a database password, the hook can block the submission and ask the user to redact it.
+
+To keep sensitive information out of conversation history, run the check before writing to history and avoid echoing the original text in errors and logs.
+
+##### ② Inject context dynamically based on user input
+
+I find this particularly useful for coding agents.
+
+| User input | Context the hook adds automatically |
+|---|---|
+| Help me fix `#123` | Issue description, comments and acceptance criteria |
+| Help me change the database schema | Database design conventions and migration rules |
+| Help me implement login | Project authentication architecture and security guidelines |
+| Review my current changes | Current Git diff and review checklist |
+| Continue the last refactoring task | Memories relevant to the current task |
+
+This differs from context injection at `SessionStart`.
+
+| | `SessionStart` | `UserPromptSubmit` |
+|---|---|---|
+| Trigger | Session creation or context reconstruction | Each user submission |
+| Basis for selecting information | Current project, environment and session | Content of the current user input |
+| Suitable information | General project rules and environment details | Task-specific rules, knowledge and memories |
+
+For example, `UserPromptSubmit` can retrieve memories based on user intent, run retrieval-augmented generation (RAG), recommend skills or load rules dynamically. This reduces the amount of context that needs to stay loaded.
+
+##### ③ Rewrite user input
+
+Pi and OpenCode support this natively.
+
+Examples include the following.
+
+- Expand an issue number into a complete task description.
+- Expand user shorthand into a standard prompt.
+- Add file references automatically.
+- Redact sensitive information from input.
+
+The Pi repository includes a ready-to-use [example extension, input-transform.ts](../../../references/pi/packages/coding-agent/examples/extensions/input-transform.ts#L15).
+
+The user enters
+
+```text
+?quick What is TypeScript?
+```
+
+The extension rewrites it automatically to
+
+```text
+Respond briefly in 1-2 sentences: What is TypeScript?
+```
+
+The hooks of the same name in Claude Code, Codex and Grok Build provide no standard return field for directly rewriting the user prompt.
+
+##### ④ Handle requests locally
+
+Some requests need no model call.
+
+The Pi example above handles two such requests.
+
+- Enter `ping` to receive `pong` immediately.
+- Enter `time` to receive the current time immediately.
+
+Returning `handled` ends input processing and saves the cost of a model call.
+
+##### ⑤ Auditing, statistics and state management
+
+- Count tasks submitted by users.
+- Record task start times.
+- Associate user requests with external tickets.
+- Reset selected runtime state when the user submits a new instruction.
+
+#### 4. Design suggestions for nanoPyCodeAgent
+
+Given the current hook design in [0.13.x.md](../../../docs/dev_notes/zh-CN/0.13.x.md#L31), I suggest the following definition.
+
+- **`UserPromptSubmit`**
+  - **Meaning** — The user submits a message for the agent to process.
+  - **Timing** — After local command handling and before writing the user message to conversation history.
+  - **Uses**
+    - Check and block user input.
+    - Dynamically load rules, knowledge and relevant memories based on the input.
+    - Supply context for the task.
+    - Record task information and statistics.
+
+##### Trigger conditions
+
+| Scenario | Fires? |
+|---|---|
+| First message in interactive mode | ✅ |
+| User asks a follow-up question | ✅ |
+| Initial task in headless mode | ✅ |
+| User adds a mid-turn instruction (future steer support) | ✅ |
+| Blank input | ❌ |
+| Local commands such as `/exit` | ❌ |
+| Tool results returned to the model | ❌ |
+| Automatic retry of a model request | ❌ |
+| Continued execution after context compaction | ❌ |
+| A `TurnStop` hook requests continuation | ❌ |
+
+##### Where to place it in the current code
+
+- Interactive mode — [agent.py:1136](../../../src/nanopycodeagent/agent.py#L1136), before `messages.append()`.
+- Headless mode — [agent.py:1194](../../../src/nanopycodeagent/agent.py#L1194), before creating the initial user message.
+
+Both [tool results](../../../src/nanopycodeagent/agent.py#L985) and [truncation recovery prompts](../../../src/nanopycodeagent/agent.py#L749) currently use `role: "user"`. The `role` field alone cannot determine whether the hook should fire. Check the message source.
+
+##### Suggested capabilities for the first version
+
+| Capability | Recommendation |
+|---|---|
+| Allow input | Support |
+| Block and show the reason to the user | Support |
+| Inject `additionalContext` | Support |
+| Modify the original prompt directly | Defer |
+| Handle requests locally | Defer |
+| `matcher` | Omit for now, consistent with Claude Code, Codex and Grok Build |
+
+For the first version, follow Codex’s approach and keep original user input separate from hook-supplied context to simplify future auditing and debugging.
+
+**In short, `SessionStart` prepares the session, `UserPromptSubmit` checks and supplements the task the user just submitted, and `PreToolUse` checks the specific action the agent is about to take.**
 
 ---
 
